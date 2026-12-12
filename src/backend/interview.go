@@ -53,6 +53,7 @@ type InterviewTemplate struct {
 	ReviewDiff      string   `json:"reviewDiff,omitempty"`
 	StarterDir      string   `json:"starterDir,omitempty"`
 	Sections        []string `json:"sections,omitempty"`
+	DefenseMinutes  int      `json:"defenseMinutes,omitempty"`
 	Rubric          []string `json:"rubric,omitempty"`
 }
 
@@ -119,7 +120,9 @@ type InterviewRound struct {
 	Sections        []string `json:"sections,omitempty"`
 	// ReviewLines is the fixed diff, snapshotted so a later fixture edit cannot rewrite
 	// a session already in progress.
-	ReviewLines      []string          `json:"reviewLines,omitempty"`
+	ReviewLines []string `json:"reviewLines,omitempty"`
+	// DefenseMinutes is the trailing unaided window in which AI assistance is closed.
+	DefenseMinutes   int               `json:"defenseMinutes,omitempty"`
 	Status           string            `json:"status"`
 	StartedAt        string            `json:"startedAt,omitempty"`
 	Deadline         string            `json:"deadline,omitempty"`
@@ -143,6 +146,32 @@ type InterviewSession struct {
 	Status         string            `json:"status"`
 	PublishedAt    string            `json:"publishedAt,omitempty"`
 	Rounds         []*InterviewRound `json:"rounds"`
+	// AssistantTurns is the server-owned transcript. The client never supplies history.
+	AssistantTurns []AssistantTurn `json:"assistantTurns,omitempty"`
+	// AssistantDecisions records what the candidate did with each suggestion.
+	AssistantDecisions []AssistantDecision `json:"assistantDecisions,omitempty"`
+}
+
+// AssistantTurn is one recorded exchange. Status is "ok" or "provider-error"; a provider
+// outage is recorded as data and never counted against the candidate.
+type AssistantTurn struct {
+	ID        string `json:"id"`
+	RoundID   string `json:"roundId"`
+	Seq       int    `json:"seq"`
+	Role      string `json:"role"`
+	Content   string `json:"content"`
+	Status    string `json:"status"`
+	RequestID string `json:"requestId,omitempty"`
+	At        string `json:"at"`
+}
+
+// AssistantDecision is an explicit apply or reject of a suggestion.
+type AssistantDecision struct {
+	RoundID      string `json:"roundId"`
+	TurnID       string `json:"turnId"`
+	Decision     string `json:"decision"`
+	ArtifactHash string `json:"artifactHash,omitempty"`
+	At           string `json:"at"`
 }
 
 // InterviewReportRound is one row of the report.
@@ -184,6 +213,7 @@ const (
 	maxDraftFileSize     = 1 << 20
 	maxReviewComments    = 100
 	maxReviewCommentSize = 2000
+	maxAssistantMessage  = 4000
 )
 
 // interviewRoot is the on-disk home of tracks, templates, private fixtures and sessions.
@@ -487,6 +517,7 @@ func handleInterviewsRoot(w http.ResponseWriter, r *http.Request) {
 			ReviewDiff:      tmpl.ReviewDiff,
 			StarterDir:      tmpl.StarterDir,
 			Sections:        tmpl.Sections,
+			DefenseMinutes:  tmpl.DefenseMinutes,
 			Status:          roundPending,
 			Draft:           InterviewDraft{Language: tmpl.Language, Files: map[string]string{}, Notes: ""},
 		}
@@ -529,6 +560,17 @@ func handleInterviewRoutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Round commands: rounds/{rid}/{action}
+	if len(parts) == 6 && parts[1] == "rounds" && parts[3] == "assistant" && r.Method == http.MethodPost {
+		switch parts[4] {
+		case "messages":
+			handleAssistantMessage(w, r, id, parts[2])
+		case "decisions":
+			handleAssistantDecision(w, r, id, parts[2])
+		default:
+			writeJSONError(w, http.StatusNotFound, "unknown assistant action")
+		}
+		return
+	}
 	if len(parts) == 4 && parts[1] == "rounds" && r.Method == http.MethodPost {
 		switch parts[3] {
 		case "start":
@@ -1317,6 +1359,231 @@ func handleInterviewPublish(w http.ResponseWriter, r *http.Request, id string) {
 
 // buildReport applies the published scoring model. A round is 50% outcome, 30% reasoning
 // and 20% verification. Missing evidence stays pending, never zero.
+// assistantComplete is the one provider entry point. It is a variable so tests can
+// substitute a stub, and so an outage is handled as recorded data rather than as a
+// candidate failure.
+var assistantComplete = func(prompt string) (string, error) {
+	provider := config.DefaultAIProvider
+	var apiKey string
+	switch provider {
+	case "openai":
+		apiKey = os.Getenv("OPENAI_API_KEY")
+	case "anthropic":
+		apiKey = os.Getenv("ANTHROPIC_API_KEY")
+	default:
+		provider = "gemini"
+		apiKey = os.Getenv("GEMINI_API_KEY")
+	}
+	if apiKey == "" {
+		return "", fmt.Errorf("no API key configured for provider %s", provider)
+	}
+	switch provider {
+	case "gemini":
+		return callGeminiChat(prompt, apiKey)
+	case "openai":
+		return callOpenAIChat(prompt, apiKey)
+	default:
+		return "", fmt.Errorf("provider %s is not wired for interview assistance", provider)
+	}
+}
+
+// assistantGate decides whether assistance is available right now. Only the round's
+// designated assisted phase permits it, and the trailing defense window closes it.
+func assistantGate(round *InterviewRound) error {
+	if round.AIPolicy != "allowed" {
+		return fmt.Errorf("AI assistance is not allowed in this round")
+	}
+	if round.Status != roundActive {
+		return fmt.Errorf("round is not active")
+	}
+	if round.Deadline == "" {
+		return nil
+	}
+	deadline, err := time.Parse(time.RFC3339, round.Deadline)
+	if err != nil {
+		return nil
+	}
+	if round.DefenseMinutes > 0 && time.Now().UTC().After(deadline.Add(-time.Duration(round.DefenseMinutes)*time.Minute)) {
+		return fmt.Errorf("the unaided defense has started; AI assistance is closed")
+	}
+	return nil
+}
+
+func turnsForRound(s *InterviewSession, roundID string) []AssistantTurn {
+	out := make([]AssistantTurn, 0)
+	for _, turn := range s.AssistantTurns {
+		if turn.RoundID == roundID {
+			out = append(out, turn)
+		}
+	}
+	return out
+}
+
+func buildAssistantPrompt(round *InterviewRound, message string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are assisting a candidate during a timed interview round titled %q.\n", round.Title)
+	b.WriteString("Suggest approaches and code, but do not claim the work is correct; the candidate must verify it.\n\n")
+	if round.Statement != "" {
+		b.WriteString("Problem statement:\n")
+		b.WriteString(round.Statement)
+		b.WriteString("\n\n")
+	}
+	if len(round.Draft.Files) > 0 {
+		b.WriteString("Candidate's current code:\n")
+		names := make([]string, 0, len(round.Draft.Files))
+		for name := range round.Draft.Files {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			fmt.Fprintf(&b, "--- %s ---\n%s\n", name, round.Draft.Files[name])
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("Candidate asks:\n")
+	b.WriteString(message)
+	return b.String()
+}
+
+func handleAssistantMessage(w http.ResponseWriter, r *http.Request, id, rid string) {
+	interviewMu.Lock()
+	defer interviewMu.Unlock()
+
+	s, err := loadSession(id)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	round := findRound(s, rid)
+	if round == nil {
+		writeJSONError(w, http.StatusNotFound, "round not found")
+		return
+	}
+	persistDeadlineFreezes(s, enforceDeadlines(s))
+
+	var req struct {
+		RequestID string `json:"requestId"`
+		Message   string `json:"message"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad request: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Message) == "" {
+		writeJSONError(w, http.StatusBadRequest, "message is empty")
+		return
+	}
+	if len(req.Message) > maxAssistantMessage {
+		writeJSONError(w, http.StatusBadRequest, "message is too long")
+		return
+	}
+
+	if gateErr := assistantGate(round); gateErr != nil {
+		writeJSONError(w, http.StatusConflict, gateErr.Error())
+		return
+	}
+
+	// Idempotency: a retried request must not produce a second turn or a second billable
+	// provider call.
+	if req.RequestID != "" {
+		for _, turn := range s.AssistantTurns {
+			if turn.RequestID == req.RequestID && turn.Role == "assistant" {
+				writeJSON(w, http.StatusOK, map[string]interface{}{
+					"turns": turnsForRound(s, rid), "deduplicated": true,
+				})
+				return
+			}
+		}
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	s.AssistantTurns = append(s.AssistantTurns, AssistantTurn{
+		ID: uuid.NewString(), RoundID: rid, Seq: len(s.AssistantTurns),
+		Role: "candidate", Content: req.Message, Status: "ok", At: now,
+	})
+
+	reply, providerErr := assistantComplete(buildAssistantPrompt(round, req.Message))
+	status := "ok"
+	content := reply
+	if providerErr != nil {
+		// Visible in the transcript, and explicitly not the candidate's fault.
+		status = "provider-error"
+		content = "The assistant is unavailable: " + providerErr.Error()
+	}
+	s.AssistantTurns = append(s.AssistantTurns, AssistantTurn{
+		ID: uuid.NewString(), RoundID: rid, Seq: len(s.AssistantTurns),
+		Role: "assistant", Content: content, Status: status,
+		RequestID: req.RequestID, At: time.Now().UTC().Format(time.RFC3339),
+	})
+
+	if err := saveSession(s); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	appendEvent(id, "AssistantReplyRecorded", map[string]interface{}{"roundId": rid, "status": status})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"turns": turnsForRound(s, rid)})
+}
+
+func handleAssistantDecision(w http.ResponseWriter, r *http.Request, id, rid string) {
+	interviewMu.Lock()
+	defer interviewMu.Unlock()
+
+	s, err := loadSession(id)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	round := findRound(s, rid)
+	if round == nil {
+		writeJSONError(w, http.StatusNotFound, "round not found")
+		return
+	}
+
+	var req struct {
+		TurnID   string `json:"turnId"`
+		Decision string `json:"decision"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad request: "+err.Error())
+		return
+	}
+	if req.Decision != "applied" && req.Decision != "rejected" {
+		writeJSONError(w, http.StatusBadRequest, "decision must be applied or rejected")
+		return
+	}
+
+	found := false
+	for _, turn := range s.AssistantTurns {
+		if turn.ID == req.TurnID && turn.RoundID == rid && turn.Role == "assistant" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeJSONError(w, http.StatusNotFound, "assistant turn not found")
+		return
+	}
+
+	// A repeated decision is a no-op, so a double click cannot double count.
+	for _, d := range s.AssistantDecisions {
+		if d.TurnID == req.TurnID && d.Decision == req.Decision {
+			writeJSON(w, http.StatusOK, map[string]interface{}{"decisions": s.AssistantDecisions})
+			return
+		}
+	}
+
+	s.AssistantDecisions = append(s.AssistantDecisions, AssistantDecision{
+		RoundID: rid, TurnID: req.TurnID, Decision: req.Decision,
+		ArtifactHash: round.ArtifactHash, At: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err := saveSession(s); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	appendEvent(id, "AssistantDecisionRecorded", map[string]interface{}{"roundId": rid, "decision": req.Decision})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"decisions": s.AssistantDecisions})
+}
+
 func buildReport(s *InterviewSession) *InterviewReport {
 	report := &InterviewReport{
 		SessionID:      s.ID,

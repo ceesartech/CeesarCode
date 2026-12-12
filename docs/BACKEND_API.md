@@ -309,6 +309,8 @@ data/interviews/
 | `POST` | `/api/v1/interviews/{id}/rounds/{rid}/draft` | Saves the candidate's latest draft for a round. |
 | `POST` | `/api/v1/interviews/{id}/rounds/{rid}/run` | Runs the draft in the sandbox and returns stdout, stderr, and a coarse verdict. |
 | `POST` | `/api/v1/interviews/{id}/rounds/{rid}/finish` | Freezes the latest draft, archives it, and judges it. |
+| `POST` | `/api/v1/interviews/{id}/rounds/{rid}/assistant/messages` | Sends one message to the instrumented assistant and records both turns. |
+| `POST` | `/api/v1/interviews/{id}/rounds/{rid}/assistant/decisions` | Records an `applied` or `rejected` decision on one assistant turn. |
 | `POST` | `/api/v1/interviews/{id}/ratings` | Records the interviewer's 0-4 dimensions for one round. |
 | `GET` | `/api/v1/interviews/{id}/report` | Builds the weighted report from stored evidence. |
 | `POST` | `/api/v1/interviews/{id}/publish` | Marks the session published and returns the report. |
@@ -414,6 +416,29 @@ The response is `{"session": <session>}` with the round's draft replaced:
   }
 }
 ```
+
+#### `POST /api/v1/interviews/{id}/rounds/{rid}/assistant/messages`
+
+Body: `{ "message": string, "requestId": string }`. Response: `{ "turns": [AssistantTurn], "deduplicated"?: bool }`.
+
+Assistance is available only while the round is `active` **and** its `aiPolicy` is
+`allowed`. It also closes `defenseMinutes` before the deadline, so the unaided defense
+starts on time. A call outside those windows returns `409`.
+
+`requestId` makes the call idempotent: a retried request with the same id returns the
+recorded turns and does not call the provider again.
+
+A provider outage is recorded as an `assistant` turn with `status: "provider-error"` and
+returns `200`. It is never counted against the candidate.
+
+#### `POST /api/v1/interviews/{id}/rounds/{rid}/assistant/decisions`
+
+Body: `{ "turnId": string, "decision": "applied" | "rejected" }`. Response:
+`{ "decisions": [AssistantDecision] }`.
+
+The turn must exist in that round (`404` otherwise) and the decision must be one of the
+two values (`400` otherwise). A repeated decision is a no-op, so a double click cannot
+double count. The decision records the round's `artifactHash` at the time of the call.
 
 #### `POST /api/v1/interviews/{id}/rounds/{rid}/run`
 

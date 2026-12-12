@@ -76,6 +76,20 @@ export function submitRating(id, payload) {
   )
 }
 
+export function sendAssistantMessage(id, rid, payload) {
+  return postJson(
+    `${BASE_URL}/${encodeURIComponent(id)}/rounds/${encodeURIComponent(rid)}/assistant/messages`,
+    payload
+  )
+}
+
+export function recordAssistantDecision(id, rid, payload) {
+  return postJson(
+    `${BASE_URL}/${encodeURIComponent(id)}/rounds/${encodeURIComponent(rid)}/assistant/decisions`,
+    payload
+  )
+}
+
 export function getReport(id) {
   return request(`${BASE_URL}/${encodeURIComponent(id)}/report`, { method: 'GET' })
 }

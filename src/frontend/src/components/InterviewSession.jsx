@@ -8,7 +8,9 @@ import {
   finishRound,
   submitRating,
   getReport,
-  publishReport
+  publishReport,
+  sendAssistantMessage,
+  recordAssistantDecision
 } from '../interviewApi'
 
 function getTheme(isDarkMode) {
@@ -138,6 +140,8 @@ export default function InterviewSession({ isDarkMode }) {
   const [draftsByRound, setDraftsByRound] = useState({})
   const [runResultsByRound, setRunResultsByRound] = useState({})
   const [ratingsByRound, setRatingsByRound] = useState({})
+  const [assistantByRound, setAssistantByRound] = useState({})
+  const [assistantInput, setAssistantInput] = useState('')
 
   const [report, setReport] = useState(null)
   const [showReport, setShowReport] = useState(false)
@@ -352,6 +356,43 @@ export default function InterviewSession({ isDarkMode }) {
       const sections = { ...(current.sections || {}), [name]: value }
       return { ...prev, [roundId]: { ...current, sections } }
     })
+  }
+
+  const handleSendAssistant = async (round) => {
+    if (!session || !round || busyAction) return
+    const message = assistantInput.trim()
+    if (!message) return
+    setBusyAction(`assistant-${round.id}`)
+    setErrorMessage('')
+    try {
+      // The request id makes a retry idempotent: the server will not create a second turn.
+      const requestId = `${round.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+      const data = await sendAssistantMessage(session.id, round.id, { message, requestId })
+      if (!mountedRef.current) return
+      setAssistantByRound((prev) => ({ ...prev, [round.id]: (data && data.turns) || [] }))
+      setAssistantInput('')
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Assistant request failed.')
+    } finally {
+      if (mountedRef.current) setBusyAction('')
+    }
+  }
+
+  const handleAssistantDecision = async (round, turnId, decision) => {
+    if (!session || !round || busyAction) return
+    setBusyAction(`decision-${round.id}`)
+    setErrorMessage('')
+    try {
+      await recordAssistantDecision(session.id, round.id, { turnId, decision })
+      if (!mountedRef.current) return
+      setStatusMessage(`Recorded: ${decision}`)
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to record decision.')
+    } finally {
+      if (mountedRef.current) setBusyAction('')
+    }
   }
 
   const handleStartRound = async (round) => {
@@ -740,6 +781,11 @@ export default function InterviewSession({ isDarkMode }) {
     const isCodeOrModeling = round.primitive === 'code' || round.primitive === 'modeling'
     const isDesign = round.primitive === 'design'
     const isReview = round.primitive === 'review'
+    const assistantTurns = Array.isArray(assistantByRound[round.id])
+      ? assistantByRound[round.id]
+      : (session && Array.isArray(session.assistantTurns)
+        ? session.assistantTurns.filter((t) => t.roundId === round.id)
+        : [])
     const rubricItems = Array.isArray(round.rubric) ? round.rubric : []
     const remSeconds = typeof remainingByRound[round.id] === 'number'
       ? remainingByRound[round.id]
@@ -1081,6 +1127,76 @@ export default function InterviewSession({ isDarkMode }) {
                   <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: theme.error }}>
                     {runResult.stderr || '(empty)'}
                   </pre>
+                </div>
+              </div>
+            )}
+
+            {round.aiPolicy === 'allowed' && (
+              <div style={{ borderTop: `1px solid ${theme.border}`, paddingTop: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                  <span style={{ fontSize: '12px', fontWeight: '600', color: theme.textSecondary }}>Assistant (recorded)</span>
+                  {round.defenseMinutes > 0 && (
+                    <span style={{ fontSize: '11px', color: theme.textSecondary }}>
+                      Closes {round.defenseMinutes} min before the deadline
+                    </span>
+                  )}
+                </div>
+
+                {assistantTurns.map((turn) => (
+                  <div
+                    key={turn.id}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: '6px',
+                      backgroundColor: turn.role === 'assistant' ? theme.background : theme.codeBackground,
+                      border: `1px solid ${turn.status === 'provider-error' ? theme.error : theme.border}`
+                    }}
+                  >
+                    <div style={{ fontSize: '11px', color: theme.textSecondary, marginBottom: '4px' }}>
+                      {turn.role}{turn.status === 'provider-error' ? ' (unavailable)' : ''}
+                    </div>
+                    <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12px', color: theme.text, fontFamily: 'inherit' }}>
+                      {turn.content}
+                    </pre>
+                    {turn.role === 'assistant' && turn.status === 'ok' && (
+                      <div style={{ display: 'flex', gap: '8px', marginTop: '8px' }}>
+                        <button
+                          type="button"
+                          onClick={() => handleAssistantDecision(round, turn.id, 'applied')}
+                          disabled={isBusy}
+                          style={buttonStyle('secondary', isBusy)}
+                        >
+                          Applied
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleAssistantDecision(round, turn.id, 'rejected')}
+                          disabled={isBusy}
+                          style={buttonStyle('secondary', isBusy)}
+                        >
+                          Rejected
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <input
+                    type="text"
+                    value={assistantInput}
+                    onChange={(e) => setAssistantInput(e.target.value)}
+                    placeholder="Ask the assistant..."
+                    style={{ ...inputStyle, flex: 1 }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleSendAssistant(round)}
+                    disabled={isBusy || !assistantInput.trim()}
+                    style={buttonStyle('primary', isBusy || !assistantInput.trim())}
+                  >
+                    {busyAction === `assistant-${round.id}` ? 'Sending...' : 'Send'}
+                  </button>
                 </div>
               </div>
             )}
