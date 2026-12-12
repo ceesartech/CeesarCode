@@ -9,6 +9,7 @@ The CeesarCode backend is a Go-based REST API server that handles problem manage
 - [Architecture](#architecture)
 - [API Endpoints](#api-endpoints)
 - [Interview Mode](#interview-mode)
+- [Access and Hardening](#access-and-hardening)
 - [Request/Response Formats](#requestresponse-formats)
 - [Code Execution](#code-execution)
 - [Problem Management](#problem-management)
@@ -283,7 +284,10 @@ list or serve them. Judge output is redacted before it leaves the backend: a ver
 carries per-test name, status, and time only, and the executor `message` field (which can
 contain the expected output) is dropped. The whole module is built for one supervised
 candidate on a local, single-operator instance: one global mutex serializes every session
-read and write, and there is no authentication, tenancy, or candidate-to-operator split.
+read and write, and it is released while a provider call is in flight so a slow model
+cannot stall other sessions. Interviewer-only actions are guarded by an optional token
+(see [Access and Hardening](#access-and-hardening)); there is no tenancy and no
+candidate-to-operator split beyond that.
 
 Storage layout, rooted at `CQ_INTERVIEW_DIR`:
 
@@ -308,17 +312,22 @@ data/interviews/
 | `POST` | `/api/v1/interviews/{id}/rounds/{rid}/start` | Opens a round and stamps the server-owned deadline. |
 | `POST` | `/api/v1/interviews/{id}/rounds/{rid}/draft` | Saves the candidate's latest draft for a round. |
 | `POST` | `/api/v1/interviews/{id}/rounds/{rid}/run` | Runs the draft in the sandbox and returns stdout, stderr, and a coarse verdict. |
-| `POST` | `/api/v1/interviews/{id}/rounds/{rid}/finish` | Freezes the latest draft, archives it, and judges it. |
+| `POST` | `/api/v1/interviews/{id}/rounds/{rid}/finish` | Freezes the latest draft, archives it, and judges it outside the session lock. |
 | `POST` | `/api/v1/interviews/{id}/rounds/{rid}/assistant/messages` | Sends one message to the instrumented assistant and records both turns. |
 | `POST` | `/api/v1/interviews/{id}/rounds/{rid}/assistant/decisions` | Records an `applied` or `rejected` decision on one assistant turn. |
 | `POST` | `/api/v1/interviews/{id}/ratings` | Records the interviewer's 0-4 dimensions for one round. |
-| `GET` | `/api/v1/interviews/{id}/report` | Builds the weighted report from stored evidence. |
+| `GET` | `/api/v1/interviews/{id}/report` | Builds the weighted report from stored evidence. Without the token it is `403` until published, then the candidate view only. |
 | `POST` | `/api/v1/interviews/{id}/publish` | Marks the session published and returns the report. |
 
 `GET /api/v1/interviews/tracks` returns `{"tracks": [{id, title, description,
 totalMinutes, rounds: [{id, title, primitive, durationMinutes, weight, aiPolicy,
 language}]}]}`, with tracks sorted by id. Round `statement`, `rubric`, `problemId`,
 `privateFixture`, and `evaluator` are only revealed once a session exists.
+
+Interviewer actions in interview mode are `ratings`, `publish`, the per-session `llm`
+route, `llm-review`, `notes-summary`, and every pool route, reads included. They require
+the `X-Interviewer-Token` header whenever `CQ_INTERVIEWER_TOKEN` is set, and a caller
+without it sees a projected session. See [Access and Hardening](#access-and-hardening).
 
 ### Request and Response Examples
 
@@ -442,8 +451,10 @@ double count. The decision records the round's `artifactHash` at the time of the
 
 #### `POST /api/v1/interviews/{id}/rounds/{rid}/run`
 
-**Request**: the same draft payload as `draft`. The draft is applied and saved before the
-sandbox runs; a request that is rejected with `400` saves nothing.
+**Request**: the same draft payload as `draft`, plus an optional `stdin` string passed to
+the program and never saved. The draft is applied and saved before the sandbox runs; a
+request that is rejected with `400` saves nothing. The sandbox runs without the session
+lock, so a slow run never stalls other sessions.
 
 **Response**:
 ```json
@@ -458,10 +469,11 @@ sandbox runs; a request that is rejected with `400` saves nothing.
 
 `verdict` is coarse: `Accepted` means exit code 0, `Rejected` a non-zero exit, and
 `Time Limit Exceeded` a kill by the timeout. It is not a correctness judgement, and
-stdout is the candidate's own output, never the expected output. `run` stages inputs from
-`data/problems/{problemId}/v1` when the round sets `problemId` and that directory exists,
-and otherwise from the round's private fixture; in both cases only `.in` inputs are
-staged, so expected `.out` files never enter the sandbox.
+stdout is the candidate's own output, never the expected output. `run` never stages test
+inputs or expected outputs, and never reads the private fixture. The program runs with
+only the given `stdin`. A SQL round is the one exception: it needs the public
+`schema.sql` and database from `data/problems/{problemId}/v1/public`, and returns `400`
+when the round has no such bundle.
 
 #### `POST /api/v1/interviews/{id}/rounds/{rid}/finish`
 
@@ -484,9 +496,17 @@ staged, so expected `.out` files never enter the sandbox.
     ]
   },
   "outcome": 0.6666666666666666,
+  "judgeStatus": "complete",
   "remainingSeconds": 0
 }
 ```
+
+Judging runs after the freeze and outside the session lock. `judgeStatus` is `pending`
+while it runs, then `complete` or `error`. `finish` waits for judging it started itself,
+so its response usually carries the verdict. A round frozen by its deadline is judged in
+the background, and the client refreshes the session until `judgeStatus` leaves
+`pending`. A verdict is applied only if the round still holds the artifact that was
+graded, and judging interrupted by a restart resumes at startup.
 
 #### `POST /api/v1/interviews/{id}/ratings`
 
@@ -595,6 +615,7 @@ trusted from a request or echoed back into a decision.
 | `createdAt` | string | RFC 3339 creation time. | server |
 | `status` | string | `active` or `published`. | server |
 | `publishedAt` | string | RFC 3339 time of the first publish. | server |
+| `rev` | int | Increases on every save. A client discards any response with a lower `rev` than the state it shows. | server |
 | `rounds` | `[]InterviewRound` | Ordered snapshot of the track's rounds. | server |
 
 #### `InterviewRound`
@@ -620,10 +641,12 @@ trusted from a request or echoed back into a decision.
 | `remainingSeconds` | int64 | Recomputed from `deadline` on every read, floored at 0. | server |
 | `draft` | `InterviewDraft` | Last acknowledged candidate work. | client |
 | `artifactHash` | string | SHA-256 over language, sorted file names, and file contents. | server |
-| `verdict` | `InterviewVerdict` | Redacted judge result, absent until judged. | server |
+| `verdict` | `InterviewVerdict` | Redacted judge result, absent until judged. A caller without the token gets it without `tests`. | server |
+| `judgeStatus` | string | `pending` while the frozen artifact is judged, then `complete` or `error`. Absent for `evaluator: none`. | server |
 | `rating` | `InterviewRating` | Interviewer evidence, absent until rated. | server |
-| `outcome` | float64 | Pass fraction from the judge, set when the round is frozen. | server |
+| `outcome` | float64 | Pass fraction from the judge, set when judging completes. | server |
 | `integrityFlags` | `[]string` | Server-recorded anomalies, for example `judge-error`. | server |
+| `llmReviewRev`, `notesSummaryRev` | int | Request counters, so an older provider response cannot overwrite a newer one. | server |
 
 #### `InterviewDraft`
 
@@ -707,27 +730,54 @@ none is complete. It contains no reviewer notes and no fixture names.
 
 ### Timing and Idempotency
 
+0. `draft`, `run`, and `finish` read and validate the request body before any state
+   check, so a malformed body returns `400` even for a frozen round.
 1. `start` stamps `startedAt` and `deadline` on the first call only. A repeat `start` on an
    active round returns the session unchanged and never moves the deadline.
 2. `remainingSeconds` is recomputed from the stored `deadline` on every read, clamped at
    0. Only an `active` round with a deadline reports a positive value; `pending` and
    `frozen` rounds report 0. A reload or a server restart cannot reset the clock.
-3. The deadline is not self-enforcing. A round past its deadline stays `active` with
-   `remainingSeconds: 0` until `finish` is called, and neither `draft` nor `run` checks the
-   deadline. Enforcement is the operator's job.
+3. The server enforces the deadline. Every session read, `start`, `draft`, `run`,
+   `finish`, the report, and publish first freeze any active round past its deadline,
+   keeping the last acknowledged draft. After that, `draft` and `run` return `409` and
+   `finish` returns the frozen artifact. A deadline freeze that cannot be saved fails the
+   request with `500`, on reads as well as writes, rather than reporting a freeze that a
+   reload would not show. The next request retries the freeze from the stored session.
 4. `finish` is idempotent. The first call applies the request draft, freezes the round,
-   archives the files and `notes.md` under `sessions/{id}/rounds/{rid}/artifact/`, sets
-   `artifactHash`, judges the frozen artifact, and returns. A second call returns `200`
-   with the same `artifactHash` and `frozenAt` and does not judge again.
-5. `finish` after the deadline still freezes the last saved draft, because there is no
-   deadline check on the path. What gets frozen is the stored draft plus anything in the
-   finish body.
+   sets `artifactHash`, archives the round under `sessions/{id}/rounds/{rid}/artifact/`,
+   and judges it. The archive holds the files, `notes.md`, `artifact.json`, and
+   `artifact.sha256`. `artifact.json` is the canonical, versioned encoding that was
+   hashed, so `sha256(artifact.json)` reproduces `artifactHash`. A second call returns
+   `200` with the same `artifactHash` and `frozenAt` and does not judge again.
+5. A `finish` that arrives after the deadline gets the artifact the deadline froze. Its
+   body is ignored, so late work cannot replace the frozen draft.
 6. A frozen round rejects further `draft` calls with `409` and further `start` calls with
    `409`.
 7. `publish` is idempotent: `status` and `publishedAt` are written once, and every call
-   returns the report.
-8. Every session handler holds one global mutex, so a `finish` racing the deadline cannot
-   produce two artifacts.
+   returns the report. The first publish writes the report to
+   `sessions/{id}/report.json` before it marks the session published, so a published
+   session always has its snapshot; if the write fails, publish returns `500` and the
+   session stays unpublished. Every later read returns that snapshot, so evidence that
+   lands afterwards, such as a slow verdict after a forced publish, cannot change what was
+   released. A sealed session whose snapshot is missing returns `500` rather than falling
+   back to live evidence; only sessions published before snapshots existed build the
+   report live. Publishing also seals the session: `start`, `draft`, `run`, assistant
+   messages and decisions, ratings, and `finish` of a round that is still active return
+   `409`. A retried `finish` of an already-frozen round still returns it with `200`.
+8. One global mutex guards every session read and write, so a `finish` racing the
+   deadline cannot produce two artifacts. The sandbox, the judge, and provider calls run
+   outside it, and each re-checks the round's state and artifact hash before saving a
+   result. At most `MAX_CONCURRENT_EXECUTIONS` rounds are judged at once; the rest queue.
+   When every sandbox slot stays busy, judging stays `pending` and retries in 15 seconds,
+   because a busy host says nothing about the candidate's code. A session read restarts
+   judging for any round still `pending`, for example after a verdict could not be saved,
+   but never during that 15-second backoff, so a polling client cannot defeat it.
+9. `llm-review` and `notes-summary` count requests per round. A response that finishes
+   after a newer request was made returns `409` and is discarded, as does one that
+   finishes after the session was published. A failed regeneration keeps the last
+   complete result, and both routes return `409` once the session is published.
+10. An assistant `requestId` is reserved while its provider call runs, so a concurrent
+    retry gets `409` instead of a second billable call. Deduplication is per round.
 
 ### Scoring Model
 
@@ -749,7 +799,9 @@ Each round is scored the same way across tracks:
 - Missing evidence is pending, never zero: the round's title is added to `pending`, its
   weight is left out of `total`, and `complete` stays false.
 - A judge infrastructure failure appends the `judge-error` integrity flag and leaves the
-  verdict absent, so the round stays pending instead of scoring 0.
+  verdict absent, so the round stays pending instead of scoring 0. An overall `Error`
+  verdict counts as one, and so does an `IE` status on any single test, whatever the
+  overall verdict says.
 - `total` is `sum(roundScore * weight) / sum(weight)` over complete rounds only.
 
 ### Error Codes
@@ -762,13 +814,19 @@ Errors always use the shared body shape:
 
 | Status | Condition | Example body |
 | --- | --- | --- |
-| `400` | Body is not valid JSON, or exceeds 64 KiB (16 MiB for round commands). | `{"error": "bad request: unexpected EOF"}` |
+| `400` | Body is not valid JSON, or the body exceeds its limit (4 MiB for any `/api/` path; see [Request limits and timeouts](#request-limits-and-timeouts)). | `{"error": "bad request: unexpected EOF"}` |
 | `400` | Track id does not exist. | `{"error": "unknown track: astronaut"}` |
 | `400` | Draft file name is not a base name (path traversal). | `{"error": "invalid file name: ../escape.py"}` |
 | `400` | More than 16 draft files, or one file over 1 MiB. | `{"error": "too many files"}` |
 | `400` | `run` on a round whose `primitive` is neither `code` nor `modeling`. | `{"error": "this round has no executable step"}` |
 | `400` | `run` with no files, or with no resolvable bundle. | `{"error": "no files to run"}` |
 | `400` | Rating dimension is unknown or outside 0 to 4. | `{"error": "dimension out of range (0-4): reasoning"}` |
+| `400` | `llm` with an unknown provider, a model not allowlisted for that provider, or a provider with no credentials. | `{"error": "provider openai has no credentials configured (OPENAI_API_KEY)"}` |
+| `401` | Interviewer action without the configured token. | `{"error": "interviewer token required"}` |
+| `403` | Report read without the token before the session is published. | `{"error": "the report is available once it is published"}` |
+| `409` | An older `llm-review` or `notes-summary` response, or a duplicate in-flight assistant request. | `{"error": "a newer review was requested; this result was discarded"}` |
+| `409` | Any write to a published session. | `{"error": "session is published"}` |
+| `429` | An assistant message over the candidate share of the LLM budget. Nothing is recorded. | `{"error": "LLM rate limit reached; try again in a minute"}` |
 | `404` | Session id does not exist, or escapes the interview root. | `{"error": "session not found"}` |
 | `404` | Round id does not exist in the session. | `{"error": "round not found"}` |
 | `404` | Unknown path under `/api/v1/interviews/{id}/`, or unknown round action. | `{"error": "not found"}` |
@@ -788,12 +846,18 @@ including a frozen round and a published session, and `report` is readable at an
 | Variable | Read by | Default | Effect |
 | --- | --- | --- | --- |
 | `CQ_INTERVIEW_DIR` | Backend (`src/backend/interview.go`) | `data/interviews` | Root of `tracks/`, `templates/`, `private/`, and `sessions/`, resolved against the server's working directory. Keep it outside `data/problems` so the practice API cannot list or serve it. |
-| `CQ_SANDBOX_SCOPE` | Executor (`src/executor/src/main.rs`) | `job` | `job` mounts only the current submission directory at `/runtime` through a volume subpath. `volume` (or any other value) mounts the whole runtime volume at `/runtime`. |
+| `CQ_SANDBOX_SCOPE` | Executor (`src/executor/src/main.rs`) | `job` | Only the exact value `job` scopes the mount to the current submission at `/runtime` through a volume subpath, and only the exact value `volume` widens it to the whole runtime volume. Any other value, including `VOLUME` or a typo, logs a warning and behaves as `job`. The backend refuses to start with `volume` while `CQ_INTERVIEWER_TOKEN` is set. |
+| `CQ_TLS_CERT`, `CQ_TLS_KEY` | Backend (`src/backend/security.go`) | unset | Set both to serve HTTPS directly. Startup refuses one without the other, or a file it cannot read. |
+| `CQ_BEHIND_TLS_PROXY` | Backend (`src/backend/security.go`) | unset | `1` declares that a trusted proxy terminates TLS and is the only client that can reach this port. Required, unless the TLS files are set, for a network-reachable server with a token. |
+| `LLM_MAX_CALLS_PER_MINUTE` | Backend (`src/backend/llm.go`) | `30` | Rolling per-minute cap on provider calls. Candidate assistant calls may use at most 75 percent of it, rounded down but at least one; the rest is held for interviewer reviews, summaries, and pool generation. A throttled assistant call returns `429` and records nothing. |
+| `CQ_INTERVIEWER_TOKEN` | Backend (`src/backend/security.go`) | unset | When set, interviewer actions and problem-bank changes require the `X-Interviewer-Token` header, and callers without it see a projected session. Unset means local practice mode. See [Access and Hardening](#access-and-hardening). |
 
 `CQ_SANDBOX_SCOPE=volume` is a fallback for engines without volume subpath support. It
 mounts the entire runtime volume, so a submission can read every other submission
 directory that exists on the volume at that moment, and cross-submission isolation is
-lost. Keep the default `job` for interview use.
+lost. The backend therefore refuses it whenever `CQ_INTERVIEWER_TOKEN` is set, and only
+local practice mode may use it. No other value widens the mount. See
+[the decision record](decisions/2026-12-12-interview-transport-isolation-and-quota.md).
 
 ### LLM Providers
 
@@ -813,20 +877,30 @@ only; no response ever contains any part of a key.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/v1/llm/config` | Allowlist, current default, and a per-provider `configured` boolean. |
-| `POST` | `/api/v1/interviews/{id}/llm` | Per-session provider and model override. Both must be allowlisted. |
+| `POST` | `/api/v1/interviews/{id}/llm` | Per-session provider and model override. Both must be allowlisted, and the provider must have credentials, or the call returns `400`. |
+
+`POST /api/v1/interviews/{id}/llm` validates in three steps and returns `400` at the
+first that fails: the provider id must be in the allowlist, the model must belong to that
+provider, and the provider's key must be present. Workers AI also needs
+`CLOUDFLARE_ACCOUNT_ID`. Accepting a provider with no key would only defer the failure to
+the first call, so the selection is refused up front. See
+[Access and Hardening](#access-and-hardening) for the exact bodies.
 
 ### Question Pools
 
 A pool is a stored set of generated questions. Creating a session with `poolId` draws a
-distinct question for every round that is **not** judged against fixtures. Executable
+distinct question for every round that is **not** judged against fixtures, and needs the
+interviewer token when one is set, because choosing a pool reads the question bank. A
+question whose statement matches one already drawn, ignoring case and spacing, is not
+drawn twice. Executable
 rounds keep their fixture-backed statement, because a generated question has no test
 cases, and drawing one would create a round that can never be scored.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/v1/interviews/pools` | List pools: id, label, count, generation time, provider and model. |
-| `POST` | `/api/v1/interviews/pools` | Generate a pool from `company`, `role`, `level`, `count` (max 20), plus optional `interviewType`, `questionType`, `jobSummary`. Returns `201` with the pool. |
-| `GET` | `/api/v1/interviews/pools/{id}` | Read one pool with its questions. |
+| `GET` | `/api/v1/interviews/pools` | List pools: id, label, count, generation time, provider and model. Requires the interviewer token when one is set. |
+| `POST` | `/api/v1/interviews/pools` | Generate a pool from `company`, `role`, `level`, `count` (max 20), plus optional `interviewType`, `questionType`, `jobSummary`. Returns `201` with the pool. Requires the interviewer token when one is set. |
+| `GET` | `/api/v1/interviews/pools/{id}` | Read one pool with its questions. Requires the interviewer token when one is set. |
 
 Pools are stored as `data/interviews/pools/<id>.json`. A generation failure returns `502`
 and stores nothing, so a partial pool can never be drawn from. A round that drew a question
@@ -846,6 +920,187 @@ records `drawnQuestionId` and `drawnQuestionTitle`; the session records `poolId`
   "generatedAt": "2026-12-11T22:10:00Z"
 }
 ```
+
+---
+
+## Access and Hardening
+
+These controls live in `src/backend/security.go` and apply to the whole server, not just
+interview mode. They exist so a clone-and-run instance on loopback stays frictionless
+while anything reachable from the network is protected.
+
+### Interviewer token
+
+Set `CQ_INTERVIEWER_TOKEN` and send the same value in the `X-Interviewer-Token` header.
+The server compares the header to the configured value in constant time on every guarded
+request.
+
+| Method | Path | Why it is guarded |
+| --- | --- | --- |
+| `POST` | `/api/v1/interviews/{id}/ratings` | The human rating outranks the LLM review, so only an interviewer may set it. |
+| `POST` | `/api/v1/interviews/{id}/publish` | Publishing seals the report and the session. |
+| `POST` | `/api/v1/interviews/{id}/llm` | Chooses the provider and model a session spends credit on. |
+| `POST` | `/api/v1/interviews/pools` | Pool generation spends provider credit. |
+| `GET` | `/api/v1/interviews/pools`, `/api/v1/interviews/pools/{id}` | A pool holds every candidate question for a role; reading it is reading the exam. |
+| `POST` | `/api/v1/interviews/{id}/rounds/{rid}/llm-review` | The LLM review can become the effective score, and it spends provider credit. |
+| `POST` | `/api/v1/interviews/{id}/rounds/{rid}/notes-summary` | Reviewer evidence, and it spends provider credit. |
+| any but `GET` and `HEAD` | `/api/problems`, `/api/problems/*`, `/api/problem/*`, `/api/upload`, `/api/agent/*`, `/api/v1/agent/*` | These change or delete the shared problem bank, or spend provider credit. Reads stay open. |
+
+The candidate's own browser calls the rest without a token: track listing, session
+creation, reading a session, round `start`, `draft`, `run`, `finish`, assistant messages
+and decisions, and `GET /api/v1/llm/config`.
+
+#### What a caller without the token sees
+
+With a token configured, responses are projected for a caller that does not send it:
+
+1. A session omits each round's human `rating`, its `notesSummary` (probing guidance for
+   the reviewer), its `privateFixture` reference, its `drawnQuestionId`, and the per-test
+   `verdict.tests` list, and omits the session's `poolId` and `poolLabel`. The pass count
+   stays. Per-test status and timing on private inputs would let a candidate probe the
+   hidden tests, and a pool id would let them draw more questions from the bank.
+2. `GET .../report` returns `403` until the session is published, then only the
+   `candidateView`, never reviewer notes or the per-round breakdown.
+3. The LLM review stays visible, because it is feedback for the candidate.
+
+A missing or wrong header returns:
+
+```http
+HTTP/1.1 401 Unauthorized
+Content-Type: application/json
+
+{ "error": "interviewer token required" }
+```
+
+With `CQ_INTERVIEWER_TOKEN` unset or empty the server is in **local practice mode**: every
+guarded action is allowed, and the startup log states that interviewer actions are
+unauthenticated. Startup refuses that mode when the server is reachable from the network.
+
+### Startup exposure rule
+
+The server fails closed. `validateStartupSecurity` refuses to start when the server is
+reachable from the network and no token is configured, because a candidate could
+otherwise rate and publish their own interview. It also refuses a reachable server whose
+token would travel over plain HTTP: set `CQ_TLS_CERT` and `CQ_TLS_KEY` to serve HTTPS, or
+`CQ_BEHIND_TLS_PROXY=1` when a trusted proxy terminates TLS and is the only client that
+can reach the port. A hostname bind such as `localhost` counts as loopback only if every
+address it resolves to is loopback, so a remapped name cannot pass as local. See
+[the decision record](decisions/2026-12-12-interview-transport-isolation-and-quota.md).
+
+| `CQ_BIND` | `CQ_PUBLISHED_ADDR` | Token | Result |
+| --- | --- | --- | --- |
+| `127.0.0.1` (native default) | unset | unset | Boots in local practice mode. |
+| `localhost` or any loopback IP | unset | unset | Boots in local practice mode. |
+| `0.0.0.0` | `127.0.0.1:8080` (compose default) | unset | Boots; the published port is loopback only. |
+| `0.0.0.0` | `[::1]:8080` | unset | Boots; the IPv6 loopback is accepted the same way. |
+| `0.0.0.0` | `0.0.0.0:8080` | unset | Refuses to start. |
+| `0.0.0.0` | `8080` (bare port) | unset | Refuses to start; a bare port publishes on every interface. |
+| `0.0.0.0` | unset | unset | Refuses to start; this is a manual `docker run` with no publish spec. |
+| loopback, or `0.0.0.0` published to loopback | as above | set | Boots. |
+| reachable, as in the refusing rows | as above | set | Refuses to start unless `CQ_TLS_CERT` and `CQ_TLS_KEY` are set, or `CQ_BEHIND_TLS_PROXY=1`. |
+
+In a container the server must bind `0.0.0.0` to be reachable through a published port,
+so the in-container bind says nothing about real exposure. Compose therefore passes the
+same spec it uses for the port mapping as `CQ_PUBLISHED_ADDR`:
+
+```yaml
+ports:
+  - "${CQ_PUBLISH:-127.0.0.1:8080}:8080"
+environment:
+  CQ_BIND: "0.0.0.0"
+  CQ_PUBLISHED_ADDR: "${CQ_PUBLISH:-127.0.0.1:8080}"
+  CQ_INTERVIEWER_TOKEN: "${CQ_INTERVIEWER_TOKEN:-}"
+```
+
+So the default `make start` boots without a token, while `CQ_PUBLISH=0.0.0.0:8080` or
+`CQ_PUBLISH=8080` exposes the app beyond loopback and then needs `CQ_INTERVIEWER_TOKEN`.
+The refusal message names the bind and the three ways out: set the token, bind
+`127.0.0.1`, or publish only to a loopback address.
+
+### Static file root
+
+`CQ_WEB_DIR` names the built frontend to serve. When it is unset the server tries
+`./web`, `./dist`, `../frontend/dist`, and `src/frontend/dist` in that order and serves
+the first one that validates. It never falls back to the working directory, which in a
+native run is the repository root.
+
+A candidate root is refused when it is not a directory, has no `index.html`, or contains
+any of `.git`, `data`, `go.mod`, `interviews`, `private`, `sessions`, or `src`. Those
+markers mean the directory is a project or data root, and serving one would expose
+fixtures, sessions, and source. The compose stack sets `CQ_WEB_DIR=/app/web`.
+
+When no root validates, the API still serves and every static path returns `404` with
+`frontend not built`, so a missing build cannot silently expose something else.
+
+Requests whose path has a dot-prefixed segment (`.env`, `.git/config`) or ends in `.map`
+return `404` even when the file exists, so a stray dotfile or the original sources behind
+a source map are never served. A path, or a directory's `index.html`, that resolves
+through a symlink to outside the web root also returns `404`.
+
+Every `/api/` response carries `Cache-Control: no-store`. Interviewer and candidate
+responses share URLs, so a cache that kept one could hand reviewer data to a candidate.
+
+### Request limits and timeouts
+
+| Limit | Value | Applies to |
+| --- | --- | --- |
+| JSON body | 4 MiB | every path under `/api/` |
+| Upload body | 33 MiB | `POST /api/upload` only |
+| Draft body | 16 files of 1 MiB each, 16 MiB total | round `start`, `draft`, `run`, `finish` payloads |
+| Rating and pool body | 64 KiB | `ratings`, `POST pools` |
+| Session LLM and publish body | 16 KiB | `llm`, `publish` |
+| Request header size | 1 MiB | every request |
+| Concurrent executions | `MAX_CONCURRENT_EXECUTIONS`, default 10 | sandbox runs |
+
+The 4 MiB cap is installed before any handler decodes the body, so it is the effective
+ceiling even where a handler allows more: a round command over 4 MiB fails on the outer
+cap first. An oversized JSON body is reported as `400` with the decoder's message; an
+oversized upload fails multipart parsing and returns `400` with `Failed to parse form`.
+
+`MAX_CONCURRENT_EXECUTIONS` bounds how many sandbox containers the backend starts at
+once, so a burst of requests cannot exhaust the host. A run waits up to 30 seconds for a
+free slot and then fails with `execution capacity exhausted; try again shortly`, which
+surfaces as `500` on `/api/submit`, `/api/run`, and the round `run` and `finish` routes.
+Compose leaves the variable unset, so the container uses the default of 10.
+
+The HTTP server sets `ReadHeaderTimeout` 10s, `ReadTimeout` 60s, `WriteTimeout` 5 minutes,
+`IdleTimeout` 120s, and `MaxHeaderBytes` 1 MiB. Writes are deliberately long because a
+judged round or a provider call can take minutes.
+
+### Unconfigured providers
+
+`POST /api/v1/interviews/{id}/llm` returns `400` for a provider with no credentials
+rather than accepting a selection that would fail on its first use:
+
+```json
+{ "error": "provider openai has no credentials configured (OPENAI_API_KEY)" }
+```
+
+An unknown provider returns `{"error": "unknown provider: <id>"}` and a model that does
+not belong to the provider returns
+`{"error": "model is not allowlisted for provider <id>"}`. `GET /api/v1/llm/config`
+reports the same credential state per provider as a `configured` boolean, and never any
+part of a key.
+
+### LLM environment in compose
+
+Before this change the container received no provider variables, so every AI feature
+reported a missing key under `make start`. Compose now passes the selection and every
+credential through from the host environment:
+
+```yaml
+LLM_PROVIDER: "${LLM_PROVIDER:-}"
+LLM_MODEL: "${LLM_MODEL:-}"
+GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
+CLOUDFLARE_API_TOKEN: "${CLOUDFLARE_API_TOKEN:-}"
+CLOUDFLARE_ACCOUNT_ID: "${CLOUDFLARE_ACCOUNT_ID:-}"
+```
+
+An unset key passes through as empty, which is exactly the unconfigured state described
+above, so the provider reports itself unavailable instead of failing at call time. Export
+the keys in the host shell before `make start`.
 
 ---
 
@@ -1074,19 +1329,33 @@ FC_ROOTFS=/path/to/rootfs.ext4
 
 ### Server Configuration
 
-- **Port**: 8080 (hardcoded, can be made configurable)
-- **Data Directory**: `../../dist/data/problems` (relative to binary)
-- **Static Directory**: `./` (current directory)
+- **Bind and port**: `CQ_BIND` (default `127.0.0.1`) and `PORT` (default `8080`). The bind is also the value the startup exposure rule checks.
+- **Data directory**: `CQ_DATA_DIR` (default `./data/problems`), resolved against the working directory.
+- **Static directory**: `CQ_WEB_DIR`, with auto-detection when unset. It is never the working directory; see [Static file root](#static-file-root).
+- **Runtime directory**: `CQ_RUNTIME_DIR`, the directory shared with the sandbox volume. Natively it falls back to a temporary directory.
+- **Executor**: `CQ_EXECUTOR`; when unset the backend looks for `./release/executor`, `./bin/executor`, and `../../src/executor/target/release/executor`.
 
 ### Path Resolution
 
-The backend uses relative paths that resolve based on execution location:
-- Development: `src/backend/main.go` → `../../dist/data/problems`
-- Production: `dist/server` → `./data/problems`
+Paths are relative to the server's working directory unless an environment variable
+overrides them:
+
+- Data: `CQ_DATA_DIR`, default `./data/problems`.
+- Static: `CQ_WEB_DIR`, otherwise the first valid built frontend among `./web`, `./dist`, `../frontend/dist`, `src/frontend/dist`.
+- Runtime: `CQ_RUNTIME_DIR`, otherwise a temporary directory.
 
 ---
 
 ## Security Considerations
+
+### Access control and request limits
+
+- **Interviewer actions**: `ratings`, `publish`, the per-session `llm` route, `llm-review`, `notes-summary`, every pool route, and problem-bank changes require `X-Interviewer-Token` when `CQ_INTERVIEWER_TOKEN` is set. Callers without it see a projected session.
+- **Exposure**: the server refuses to start without a token when it is reachable from the network, judged from `CQ_PUBLISHED_ADDR` inside a container.
+- **Bodies**: 4 MiB for any `/api/` JSON request, 33 MiB for `POST /api/upload`.
+- **Concurrency**: `MAX_CONCURRENT_EXECUTIONS` bounds concurrent sandbox runs.
+
+The full rules, with the boot matrix, are in [Access and Hardening](#access-and-hardening).
 
 ### File Upload Security
 

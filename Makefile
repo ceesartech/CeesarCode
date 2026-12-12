@@ -83,6 +83,10 @@ verify:
 	@cd src/backend && go test ./...
 	@echo "==> cargo test"
 	@cd src/executor && cargo test
+	@echo "==> frontend: undefined-name check"
+	@cd src/frontend && npm run --silent lint
+	@echo "==> frontend: production build"
+	@cd src/frontend && npm run --silent build
 	@echo ""
 	@echo "verify: all checks passed"
 

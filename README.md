@@ -1,4 +1,4 @@
-# CeesarCode — Unified Multi-Language Coding Judge
+# CeesarCode: Unified Multi-Language Coding Judge
 
 > An end-to-end, LeetCode/CodeSignal-style coding judge you can run locally or in production. Every submission runs in a throwaway Docker sandbox. Features AI-powered question generation, pair programming assistant, and comprehensive web research.
 
@@ -124,7 +124,10 @@ A pre-production environment for testing:
 ## 🔧 Environments
 
 One Docker Compose stack, started with `make start`. The port is published to `127.0.0.1`
-only. Point `CQ_PUBLISH` at another interface if you deliberately need remote access.
+only. Point `CQ_PUBLISH` at another interface if you deliberately need remote access; the
+server then also needs `CQ_INTERVIEWER_TOKEN` and HTTPS, either `CQ_TLS_CERT` and
+`CQ_TLS_KEY` or `CQ_BEHIND_TLS_PROXY=1` behind a trusted proxy. See
+[Access and Hardening](docs/BACKEND_API.md#access-and-hardening).
 
 | Environment | Purpose | Start Command |
 |------------|---------|---------------|

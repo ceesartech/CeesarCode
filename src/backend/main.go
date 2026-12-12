@@ -189,6 +189,9 @@ type ExecJob struct {
 	Image          string `json:"image,omitempty"`
 	Evaluator      string `json:"evaluator,omitempty"`
 	DatasetDir     string `json:"dataset_dir,omitempty"`
+	// DeadlineSeconds is the whole-job budget. The executor stops starting new cases once
+	// the next one could overrun it, so the backend backstop never kills it mid-container.
+	DeadlineSeconds int `json:"deadline_seconds,omitempty"`
 }
 
 // SandboxProfile is a server-owned resource envelope. A round selects one by name, so the
@@ -265,6 +268,20 @@ func callExecutor(job ExecJob) ([]byte, error) {
 	}
 	defer release()
 
+	// The whole-job budget the executor works within. Judging runs one container per case,
+	// so a per-case timeout alone could not bound it.
+	timeout := job.TimeoutSeconds
+	if timeout <= 0 {
+		timeout = 10
+	}
+	if job.DeadlineSeconds <= 0 {
+		if job.Mode == "judge" {
+			job.DeadlineSeconds = getEnvIntOrDefault("JUDGE_DEADLINE_SECONDS", 300)
+		} else {
+			job.DeadlineSeconds = timeout + 15
+		}
+	}
+
 	jb, err := json.Marshal(job)
 	if err != nil {
 		return nil, fmt.Errorf("marshal job: %w", err)
@@ -283,16 +300,15 @@ func callExecutor(job ExecJob) ([]byte, error) {
 		return nil, fmt.Errorf("executor binary not found; set CQ_EXECUTOR")
 	}
 
-	// The executor kills its own container on timeout. This outer deadline is a backstop
-	// so a wedged docker client cannot hold the HTTP handler open forever.
-	timeout := job.TimeoutSeconds
-	if timeout <= 0 {
-		timeout = 10
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second+30*time.Second)
+	// The executor finishes within DeadlineSeconds and cleans up its own containers. This
+	// backstop only fires if the docker client itself wedges, and leaves time for cleanup.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(job.DeadlineSeconds)*time.Second+30*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, exe)
+	// A minimal environment: the executor needs docker and its own CQ_ settings, never the
+	// provider credentials the app holds.
+	cmd.Env = executorEnv(os.Environ())
 	cmd.Stdin = bytes.NewReader(jb)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -347,6 +363,8 @@ func main() {
 		log.Fatal(err)
 	}
 	initExecSlots(config.MaxConcurrentExecutions)
+	// Grade any frozen round whose judging a restart interrupted.
+	go resumePendingJudging()
 
 	mux := http.NewServeMux()
 
@@ -354,13 +372,14 @@ func main() {
 	mux.HandleFunc("/api/health", healthCheck)
 	mux.HandleFunc("/api/config", getPublicConfig)
 
-	// More specific routes first
-	mux.HandleFunc("/api/problems/create", createProblem)
-	mux.HandleFunc("/api/problems/clear", clearAllProblems)
+	// More specific routes first. Mutations and credit-spending routes are operator-only when
+	// CQ_INTERVIEWER_TOKEN is set; reads stay open.
+	mux.HandleFunc("/api/problems/create", operatorOnly(createProblem))
+	mux.HandleFunc("/api/problems/clear", operatorOnly(clearAllProblems))
 	// Handle /api/problems/{id} routes (including DELETE)
-	mux.HandleFunc("/api/problems/", handleProblemsRoutes)
+	mux.HandleFunc("/api/problems/", operatorOnly(handleProblemsRoutes))
 	// Handle /api/problems (GET only for listing, DELETE goes to handleProblemsRoutes)
-	mux.HandleFunc("/api/problems", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/problems", operatorOnly(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			listProblems(w, r)
 		} else if r.Method == http.MethodDelete {
@@ -369,17 +388,18 @@ func main() {
 		} else {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
-	})
-	mux.HandleFunc("/api/problem/", handleProblemRoutes)
+	}))
+	mux.HandleFunc("/api/problem/", operatorOnly(handleProblemRoutes))
 	mux.HandleFunc("/api/submit", submit)
 	mux.HandleFunc("/api/run", runCode)
-	mux.HandleFunc("/api/upload", uploadFile)
-	mux.HandleFunc("/api/agent/generate", generateQuestions)
-	mux.HandleFunc("/api/agent/clean", cleanAIGuestions)
+	mux.HandleFunc("/api/upload", operatorOnly(uploadFile))
+	mux.HandleFunc("/api/agent/generate", operatorOnly(generateQuestions))
+	mux.HandleFunc("/api/agent/clean", operatorOnly(cleanAIGuestions))
 
-	// New v1 API endpoints for pair programming and system design agents
-	mux.HandleFunc("/api/v1/agent/pair-programming", handlePairProgramming)
-	mux.HandleFunc("/api/v1/agent/system-design", handleSystemDesign)
+	// Legacy chat agents spend provider credit and give unaided assistance, so they are
+	// operator-only too when a token is configured.
+	mux.HandleFunc("/api/v1/agent/pair-programming", operatorOnly(handlePairProgramming))
+	mux.HandleFunc("/api/v1/agent/system-design", operatorOnly(handleSystemDesign))
 
 	// The AI provider allowlist and current selection.
 	mux.HandleFunc("/api/v1/llm/config", handleLLMConfig)
@@ -407,12 +427,17 @@ func main() {
 		mux.Handle("/", staticHandler(webRoot))
 	}
 
-	addr := config.Bind + ":" + config.Port
+	addr := listenAddr(config.Bind, config.Port)
 	log.Printf("CeesarCode server starting on %s (env: %s)", addr, config.AppEnv)
 	if interviewerToken() == "" {
 		log.Printf("interviewer actions are unauthenticated (local practice mode); set CQ_INTERVIEWER_TOKEN to require a token")
 	}
-	log.Fatal(newServer(addr, limitBodies(mux)).ListenAndServe())
+	server := newServer(addr, noStoreAPI(limitBodies(mux)))
+	if cert, key := tlsFiles(); cert != "" {
+		log.Printf("serving HTTPS with %s", cert)
+		log.Fatal(server.ListenAndServeTLS(cert, key))
+	}
+	log.Fatal(server.ListenAndServe())
 }
 
 // healthCheck returns server health status
@@ -1318,11 +1343,11 @@ func generateQuestions(w http.ResponseWriter, r *http.Request) {
 	log.Printf("Question generation completed in %v", duration)
 
 	if err != nil {
-		log.Printf("Agent API error after %v: %v", duration, err)
+		log.Printf("Agent API error after %v: %s", duration, scrubCredentials(err.Error()))
 		// Return error to user instead of silently falling back
 		response := AgentResponse{
 			Status:  "error",
-			Message: "Failed to generate AI questions: " + err.Error() + ". Please check your API key and try again.",
+			Message: "Failed to generate AI questions. Check the server log and the provider API key, then try again.",
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
@@ -1876,7 +1901,7 @@ func callAgentAPI(req AgentRequest) ([]Problem, error) {
 	aiStart := time.Now()
 	switch provider {
 	case "gemini":
-		log.Printf("Attempting AI generation with Gemini, key: %s...", apiKey[:min(10, len(apiKey))]+"...")
+		log.Printf("Attempting AI generation with Gemini")
 		problems, err := generateAIGuestions(req, apiKey)
 		aiDuration := time.Since(aiStart)
 		if err != nil {
@@ -1886,7 +1911,7 @@ func callAgentAPI(req AgentRequest) ([]Problem, error) {
 		log.Printf("Gemini AI generation completed successfully in %v", aiDuration)
 		return problems, nil
 	case "openai":
-		log.Printf("Attempting AI generation with OpenAI, key prefix: %s...", apiKey[:min(10, len(apiKey))]+"...")
+		log.Printf("Attempting AI generation with OpenAI")
 		log.Printf("OpenAI request details: Company=%s, Role=%s, Level=%s, Count=%d", req.Company, req.Role, req.Level, req.Count)
 		problems, err := generateOpenAIQuestions(req, apiKey)
 		aiDuration := time.Since(aiStart)
@@ -1902,7 +1927,7 @@ func callAgentAPI(req AgentRequest) ([]Problem, error) {
 		log.Printf("OpenAI generation successful in %v, generated %d problems", aiDuration, len(problems))
 		return problems, nil
 	case "claude":
-		log.Printf("Attempting AI generation with Claude, key: %s...", apiKey[:min(10, len(apiKey))]+"...")
+		log.Printf("Attempting AI generation with Claude")
 		problems, err := generateClaudeQuestions(req, apiKey)
 		aiDuration := time.Since(aiStart)
 		if err != nil {
@@ -2165,7 +2190,7 @@ IMPORTANT: Return ONLY the JSON array, nothing else. No markdown formatting, no 
 		// Check if it's a rate limit error
 		if gerr, ok := err.(*googleapi.Error); ok {
 			if gerr.Code == 429 {
-				log.Printf("Rate limit error (429) on attempt %d: %v", attempt+1, err)
+				log.Printf("Rate limit error (429) on attempt %d", attempt+1)
 				// Check for Retry-After header
 				if retryAfter := gerr.Header.Get("Retry-After"); retryAfter != "" {
 					log.Printf("API suggests retrying after: %s", retryAfter)
@@ -2175,7 +2200,7 @@ IMPORTANT: Return ONLY the JSON array, nothing else. No markdown formatting, no 
 				}
 			} else if gerr.Code == 401 || gerr.Code == 403 {
 				// Authentication/authorization errors - don't retry
-				return nil, fmt.Errorf("authentication failed (code %d): %v. Please check your API key.", gerr.Code, err)
+				return nil, fmt.Errorf("authentication failed (code %d); check the provider API key", gerr.Code)
 			} else if gerr.Code == 404 {
 				// Model not found - try next model
 				log.Printf("Model %s not found (404), will try next model", modelName)
@@ -2186,7 +2211,7 @@ IMPORTANT: Return ONLY the JSON array, nothing else. No markdown formatting, no 
 		}
 
 		// For other errors, log and continue retrying
-		log.Printf("Error on attempt %d with model %s: %v", attempt+1, modelName, err)
+		log.Printf("Error on attempt %d with model %s: %s", attempt+1, modelName, scrubCredentials(err.Error()))
 
 		// For final attempt, return error
 		if attempt == maxRetries-1 {
@@ -2471,7 +2496,6 @@ IMPORTANT: Return ONLY the JSON array, nothing else. No markdown formatting, no 
 	}
 
 	log.Printf("OpenAI request body size: %d bytes", len(jsonData))
-	log.Printf("OpenAI API key length: %d, prefix: %s", len(apiKey), apiKey[:min(7, len(apiKey))])
 
 	// Make HTTP request
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", "https://api.openai.com/v1/chat/completions", bytes.NewBuffer(jsonData))
@@ -2497,8 +2521,8 @@ IMPORTANT: Return ONLY the JSON array, nothing else. No markdown formatting, no 
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		log.Printf("OpenAI API error response: %s", string(bodyBytes))
-		return nil, fmt.Errorf("OpenAI API error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		log.Printf("OpenAI API error: status %d", resp.StatusCode)
+		return nil, fmt.Errorf("OpenAI API error (status %d)", resp.StatusCode)
 	}
 
 	var openAIResp struct {
@@ -2514,22 +2538,22 @@ IMPORTANT: Return ONLY the JSON array, nothing else. No markdown formatting, no 
 	}
 
 	if err := json.Unmarshal(bodyBytes, &openAIResp); err != nil {
-		log.Printf("Failed to decode OpenAI response: %v, body: %s", err, string(bodyBytes))
+		log.Printf("Failed to decode OpenAI response (%d bytes): %v", len(bodyBytes), err)
 		return nil, fmt.Errorf("failed to decode response: %v", err)
 	}
 
 	if openAIResp.Error != nil {
-		return nil, fmt.Errorf("OpenAI API error: %s (type: %s)", openAIResp.Error.Message, openAIResp.Error.Type)
+		return nil, fmt.Errorf("OpenAI API error (type: %s)", openAIResp.Error.Type)
 	}
 
 	if len(openAIResp.Choices) == 0 {
-		log.Printf("OpenAI response had no choices, full response: %s", string(bodyBytes))
+		log.Printf("OpenAI response had no choices (%d bytes)", len(bodyBytes))
 		return nil, fmt.Errorf("no choices in OpenAI response")
 	}
 
 	responseText := openAIResp.Choices[0].Message.Content
 	if responseText == "" {
-		log.Printf("OpenAI response had empty content, full response: %s", string(bodyBytes))
+		log.Printf("OpenAI response had empty content (%d bytes)", len(bodyBytes))
 		return nil, fmt.Errorf("empty content in OpenAI response")
 	}
 
@@ -2692,8 +2716,10 @@ IMPORTANT: Return ONLY the JSON array, nothing else. No markdown formatting, no 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("Claude API error (status %d): %s", resp.StatusCode, string(body))
+		// Drain so the connection can be reused; the body is not echoed because it can carry
+		// a masked key.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+		return nil, fmt.Errorf("Claude API error (status %d)", resp.StatusCode)
 	}
 
 	var claudeResp struct {
@@ -3618,12 +3644,12 @@ func handlePairProgramming(w http.ResponseWriter, r *http.Request) {
 	// Generate response using AI
 	response, err := generatePairProgrammingResponse(req)
 	if err != nil {
-		log.Printf("Pair programming error: %v", err)
+		log.Printf("Pair programming error: %s", scrubCredentials(err.Error()))
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]string{
 			"status":  "error",
-			"message": fmt.Sprintf("Failed to generate response: %v", err),
+			"message": "Failed to generate a response. Check the server log and the provider API key.",
 		})
 		return
 	}
@@ -3667,12 +3693,12 @@ func handleSystemDesign(w http.ResponseWriter, r *http.Request) {
 	// Generate response using AI
 	response, err := generateSystemDesignResponse(req)
 	if err != nil {
-		log.Printf("System design error: %v", err)
+		log.Printf("System design error: %s", scrubCredentials(err.Error()))
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]string{
 			"status":  "error",
-			"message": fmt.Sprintf("Failed to generate response: %v", err),
+			"message": "Failed to generate a response. Check the server log and the provider API key.",
 		})
 		return
 	}
@@ -3992,7 +4018,7 @@ func callOpenAIChat(prompt, apiKey string) (string, error) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("OpenAI API error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return "", fmt.Errorf("OpenAI API error (status %d)", resp.StatusCode)
 	}
 
 	var openAIResp struct {
@@ -4054,7 +4080,7 @@ func callClaudeChat(prompt, apiKey string) (string, error) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("Claude API error (status %d): %s", resp.StatusCode, string(bodyBytes))
+		return "", fmt.Errorf("Claude API error (status %d)", resp.StatusCode)
 	}
 
 	var claudeResp struct {

@@ -1237,7 +1237,7 @@ func TestLLMRejectsUnknownProvider(t *testing.T) {
 // A missing key is reported by variable name and never by value.
 func TestLLMMissingKeyNamesTheVariable(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "")
-	_, err := llmComplete("openai", "gpt-4o-mini", llmRequest{Prompt: "hi"})
+	_, err := llmComplete("openai", "gpt-6.2-sol", llmRequest{Prompt: "hi"})
 	if err == nil {
 		t.Fatal("expected an error with no key")
 	}
@@ -1308,13 +1308,13 @@ func TestSessionLLMSelection(t *testing.T) {
 		return rec.Code
 	}
 
-	if code := pick("openai", "gpt-4o"); code != http.StatusOK {
+	if code := pick("openai", "gpt-6.2-sol"); code != http.StatusOK {
 		t.Fatalf("a valid pair should be accepted, got %d", code)
 	}
 	if code := pick("openai", "gemini-2.5-pro"); code != http.StatusBadRequest {
 		t.Fatalf("a model from another provider should be rejected, got %d", code)
 	}
-	if code := pick("nope", "gpt-4o"); code != http.StatusBadRequest {
+	if code := pick("nope", "gpt-6.2-sol"); code != http.StatusBadRequest {
 		t.Fatalf("an unknown provider should be rejected, got %d", code)
 	}
 
@@ -1322,12 +1322,12 @@ func TestSessionLLMSelection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if stored.LLMProvider != "openai" || stored.LLMModel != "gpt-4o" {
+	if stored.LLMProvider != "openai" || stored.LLMModel != "gpt-6.2-sol" {
 		t.Fatalf("override not stored: %q/%q", stored.LLMProvider, stored.LLMModel)
 	}
 
 	providerID, modelID := selectionForSession(stored)
-	if providerID != "openai" || modelID != "gpt-4o" {
+	if providerID != "openai" || modelID != "gpt-6.2-sol" {
 		t.Fatalf("selection should follow the override, got %q/%q", providerID, modelID)
 	}
 }

@@ -74,9 +74,17 @@ func TestStartupRefusesExposedBindWithoutToken(t *testing.T) {
 			t.Fatalf("bind %q must be refused without a token", bind)
 		}
 	}
+	// A token alone is not enough on an exposed bind: it would travel over plain HTTP.
 	t.Setenv("CQ_INTERVIEWER_TOKEN", "set")
+	t.Setenv("CQ_BEHIND_TLS_PROXY", "")
+	t.Setenv("CQ_TLS_CERT", "")
+	t.Setenv("CQ_TLS_KEY", "")
+	if err := validateStartupSecurity("0.0.0.0"); err == nil {
+		t.Fatal("an exposed bind with a token but no TLS must be refused")
+	}
+	t.Setenv("CQ_BEHIND_TLS_PROXY", "1")
 	if err := validateStartupSecurity("0.0.0.0"); err != nil {
-		t.Fatalf("an exposed bind with a token should be allowed: %v", err)
+		t.Fatalf("an exposed bind with a token behind a TLS proxy should be allowed: %v", err)
 	}
 }
 

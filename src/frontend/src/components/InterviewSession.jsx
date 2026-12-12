@@ -210,6 +210,9 @@ export default function InterviewSession({ isDarkMode }) {
 
   const [draftsByRound, setDraftsByRound] = useState({})
   const [runResultsByRound, setRunResultsByRound] = useState({})
+  const [stdinByRound, setStdinByRound] = useState({})
+  // The newest session revision applied, so a slow, older response cannot roll the screen back.
+  const sessionRevRef = useRef({ id: null, rev: -1 })
   const [ratingsByRound, setRatingsByRound] = useState({})
   const [assistantByRound, setAssistantByRound] = useState({})
   const [assistantInput, setAssistantInput] = useState('')
@@ -271,12 +274,69 @@ export default function InterviewSession({ isDarkMode }) {
     loadLLMConfig()
   }, [])
 
+  // Judging runs after a round freezes. While any round is still being graded, refresh the
+  // session so the verdict appears without a manual reload.
+  const activeSessionId = session ? session.id : null
+  const gradingPending = Boolean(
+    session && Array.isArray(session.rounds) && session.rounds.some((r) => r.judgeStatus === 'pending')
+  )
+  const gradingPollErrorRef = useRef('')
+  useEffect(() => {
+    if (!activeSessionId || !gradingPending) return undefined
+    let cancelled = false
+    let timeoutId = null
+
+    const poll = async () => {
+      try {
+        const data = await getInterview(activeSessionId)
+        if (cancelled || !mountedRef.current) return
+        // Clear only an error that this poll set so unrelated errors stay visible.
+        const pollError = gradingPollErrorRef.current
+        if (pollError) {
+          gradingPollErrorRef.current = ''
+          setErrorMessage((prev) => (prev === pollError ? '' : prev))
+        }
+        if (data && data.session) {
+          applySession(data.session, false)
+        }
+      } catch (err) {
+        if (cancelled || !mountedRef.current) return
+        const msg = formatApiError(err, 'Could not refresh the grading status.')
+        gradingPollErrorRef.current = msg
+        setErrorMessage(msg)
+      } finally {
+        if (!cancelled && mountedRef.current) {
+          timeoutId = setTimeout(poll, 2000)
+        }
+      }
+    }
+
+    timeoutId = setTimeout(poll, 2000)
+    return () => {
+      cancelled = true
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId)
+      }
+    }
+  }, [activeSessionId, gradingPending])
+
   const handleInterviewerTokenChange = (value) => {
     setInterviewerTokenState(value)
     setInterviewerToken(value)
   }
 
   const applySession = (nextSession, resetEditors) => {
+    // Responses can arrive out of order. Every save bumps the session's rev, so drop any
+    // response older than what is already on screen.
+    if (!nextSession) {
+      sessionRevRef.current = { id: null, rev: -1 }
+    } else if (typeof nextSession.rev === 'number') {
+      const seen = sessionRevRef.current
+      if (seen.id === nextSession.id && nextSession.rev < seen.rev) {
+        return
+      }
+      sessionRevRef.current = { id: nextSession.id, rev: nextSession.rev }
+    }
     setSession(nextSession)
     if (!nextSession || !Array.isArray(nextSession.rounds)) {
       return
@@ -329,15 +389,18 @@ export default function InterviewSession({ isDarkMode }) {
   }
 
   const refreshSessionFromServer = async (sessionId) => {
-    if (!sessionId || !mountedRef.current) return
+    if (!sessionId || !mountedRef.current) return null
     try {
       const data = await getInterview(sessionId)
-      if (!mountedRef.current) return
+      if (!mountedRef.current) return null
       if (data && data.session) {
         applySession(data.session, false)
+        return data.session
       }
+      return null
     } catch (err) {
       // Background sync failure should not disrupt active work.
+      return null
     }
   }
 
@@ -353,7 +416,7 @@ export default function InterviewSession({ isDarkMode }) {
       const now = Date.now()
       const expiresMap = expiresAtByRoundRef.current
       const updates = {}
-      let shouldRefetch = false
+      const zeroedRoundIds = []
       for (let i = 0; i < activeRounds.length; i++) {
         const r = activeRounds[i]
         const exp = expiresMap[r.id]
@@ -362,7 +425,7 @@ export default function InterviewSession({ isDarkMode }) {
         updates[r.id] = computed
         if (computed === 0 && !refetchedZeroRef.current.has(r.id)) {
           refetchedZeroRef.current.add(r.id)
-          shouldRefetch = true
+          zeroedRoundIds.push(r.id)
         }
       }
       setRemainingByRound((prev) => {
@@ -378,8 +441,26 @@ export default function InterviewSession({ isDarkMode }) {
         }
         return changed ? next : prev
       })
-      if (shouldRefetch) {
-        refreshSessionFromServer(session.id)
+      if (zeroedRoundIds.length > 0) {
+        refreshSessionFromServer(session.id).then((refreshedSession) => {
+          if (!mountedRef.current) return
+          if (!refreshedSession) {
+            // Allow the next tick to retry if the refetch failed so a frozen round is not missed.
+            for (let i = 0; i < zeroedRoundIds.length; i++) {
+              refetchedZeroRef.current.delete(zeroedRoundIds[i])
+            }
+            return
+          }
+          // Server deadline may be slightly after the client's floored countdown; retry on later ticks until frozen.
+          const rounds = Array.isArray(refreshedSession.rounds) ? refreshedSession.rounds : []
+          for (let i = 0; i < zeroedRoundIds.length; i++) {
+            const roundId = zeroedRoundIds[i]
+            const refreshedRound = rounds.find((r) => r && r.id === roundId)
+            if (refreshedRound && refreshedRound.status === 'active') {
+              refetchedZeroRef.current.delete(roundId)
+            }
+          }
+        })
       }
     }
     const intervalId = setInterval(tick, 1000)
@@ -701,7 +782,7 @@ export default function InterviewSession({ isDarkMode }) {
     setErrorMessage('')
     setStatusMessage('')
     try {
-      const payload = buildPayloadForRound(round)
+      const payload = { ...buildPayloadForRound(round), stdin: stdinByRound[round.id] || '' }
       const data = await runRound(session.id, round.id, payload)
       if (!mountedRef.current) return
       const result = data && data.result ? data.result : null
@@ -805,7 +886,7 @@ export default function InterviewSession({ isDarkMode }) {
       }
       const summary = data && data.notesSummary
       if (summary && summary.status === 'error') {
-        setErrorMessage(summary.summary || 'The summary is unavailable.')
+        setErrorMessage(`${summary.summary || 'The summary is unavailable.'}${data.kept ? ' The previous summary was kept.' : ''}`)
       } else {
         setStatusMessage('Notes summarised for the reviewer.')
       }
@@ -864,7 +945,7 @@ export default function InterviewSession({ isDarkMode }) {
       }
       const review = data && data.llmReview
       if (review && review.status === 'error') {
-        setErrorMessage(review.notes || 'The LLM review is unavailable.')
+        setErrorMessage(`${review.notes || 'The LLM review is unavailable.'}${data.kept ? ' The previous review was kept.' : ''}`)
       } else {
         setStatusMessage('LLM review generated. It scores the round until a human review exists.')
       }
@@ -1620,6 +1701,31 @@ export default function InterviewSession({ isDarkMode }) {
               <div style={{ fontSize: '12px', color: theme.textSecondary }}>
                 {round.draft && round.draft.savedAt ? `Last saved: ${round.draft.savedAt}` : 'Not saved yet'}
               </div>
+              {isCodeOrModeling && (
+                <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px', color: theme.textSecondary }}>
+                  Program input (stdin) for Run
+                  <textarea
+                    value={stdinByRound[round.id] || ''}
+                    onChange={(e) => {
+                      const value = e.target.value
+                      setStdinByRound((prev) => ({ ...prev, [round.id]: value }))
+                    }}
+                    rows={3}
+                    spellCheck={false}
+                    placeholder="Optional input passed to your program when you press Run"
+                    style={{
+                      fontFamily: 'monospace',
+                      fontSize: '12px',
+                      padding: '8px',
+                      borderRadius: '6px',
+                      border: `1px solid ${theme.border}`,
+                      backgroundColor: theme.background,
+                      color: theme.text,
+                      resize: 'vertical'
+                    }}
+                  />
+                </label>
+              )}
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                 <button
                   type="button"
@@ -1808,6 +1914,30 @@ export default function InterviewSession({ isDarkMode }) {
                 </div>
               </div>
 
+              {round.judgeStatus === 'pending' && (
+                <div style={{
+                  padding: '10px',
+                  borderRadius: '6px',
+                  border: `1px solid ${theme.border}`,
+                  backgroundColor: theme.background,
+                  fontSize: '12px',
+                  color: theme.textSecondary
+                }}>
+                  Grading in progress. The verdict appears here when the judge finishes.
+                </div>
+              )}
+              {round.judgeStatus === 'error' && (
+                <div style={{
+                  padding: '10px',
+                  borderRadius: '6px',
+                  border: `1px solid ${theme.warning}`,
+                  backgroundColor: theme.background,
+                  fontSize: '12px',
+                  color: theme.warning
+                }}>
+                  Grading failed because of an infrastructure error. It is not counted against the candidate; an interviewer can review the frozen artifact.
+                </div>
+              )}
               {round.verdict && (
                 <div style={{
                   padding: '10px',
@@ -2068,6 +2198,8 @@ export default function InterviewSession({ isDarkMode }) {
     const priorities = report.candidateView && Array.isArray(report.candidateView.priorities)
       ? report.candidateView.priorities
       : []
+    // Without the interviewer token the server returns only the published candidate view.
+    const isCandidateView = !Array.isArray(report.rounds)
 
     return (
       <div style={{
@@ -2085,8 +2217,12 @@ export default function InterviewSession({ isDarkMode }) {
               Interview Report: {report.trackTitle || report.track}
             </h3>
             <div style={{ fontSize: '13px', color: theme.textSecondary }}>
-              Total Score: <strong style={{ color: theme.text }}>{typeof report.total === 'number' ? report.total.toFixed(2) : '0.00'}</strong>
-              {' | '}
+              {typeof report.total === 'number' && (
+                <>
+                  Total Score: <strong style={{ color: theme.text }}>{report.total.toFixed(2)}</strong>
+                  {' | '}
+                </>
+              )}
               Status: {report.published ? 'Published' : 'Draft'}
               {' | '}
               {report.complete ? 'Complete' : 'Incomplete'}
@@ -2101,14 +2237,16 @@ export default function InterviewSession({ isDarkMode }) {
             >
               Refresh Report
             </button>
-            <button
-              type="button"
-              onClick={handlePublishReport}
-              disabled={Boolean(busyAction) || Boolean(report.published)}
-              style={buttonStyle('primary', Boolean(busyAction) || Boolean(report.published))}
-            >
-              {report.published ? 'Published' : (busyAction === 'publish' ? 'Publishing...' : 'Publish')}
-            </button>
+            {!isCandidateView && (
+              <button
+                type="button"
+                onClick={handlePublishReport}
+                disabled={Boolean(busyAction) || Boolean(report.published)}
+                style={buttonStyle('primary', Boolean(busyAction) || Boolean(report.published))}
+              >
+                {report.published ? 'Published' : (busyAction === 'publish' ? 'Publishing...' : 'Publish')}
+              </button>
+            )}
           </div>
         </div>
 

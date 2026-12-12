@@ -28,6 +28,13 @@ services:
       CQ_PUBLISHED_ADDR: "${CQ_PUBLISH:-127.0.0.1:8080}"
       # Required when CQ_PUBLISH exposes the app beyond loopback.
       CQ_INTERVIEWER_TOKEN: "${CQ_INTERVIEWER_TOKEN:-}"
+      # Beyond loopback the token must not travel over plain HTTP. Set CQ_BEHIND_TLS_PROXY=1
+      # when a trusted proxy terminates TLS and is the only client of this port, or set
+      # CQ_TLS_CERT and CQ_TLS_KEY to paths inside the container (mount the files with an
+      # override file) to serve HTTPS directly.
+      CQ_BEHIND_TLS_PROXY: "${CQ_BEHIND_TLS_PROXY:-}"
+      CQ_TLS_CERT: "${CQ_TLS_CERT:-}"
+      CQ_TLS_KEY: "${CQ_TLS_KEY:-}"
       CQ_WEB_DIR: "/app/web"
       CQ_DATA_DIR: "/app/data/problems"
       CQ_EXECUTOR: "/app/executor"

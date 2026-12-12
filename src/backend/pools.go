@@ -203,6 +203,10 @@ func parsePoolJSON(raw string) ([]PoolQuestion, error) {
 func handleInterviewPools(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		// The pool index leads to full question banks, so a candidate must not read it.
+		if !requireInterviewer(w, r) {
+			return
+		}
 		pools, err := listPools()
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -300,6 +304,10 @@ func handleInterviewPoolRoutes(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "GET only")
 		return
 	}
+	// A pool holds every candidate question for a role; reading it is reading the exam.
+	if !requireInterviewer(w, r) {
+		return
+	}
 	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/interviews/pools/"), "/")
 	if id == "" || strings.Contains(id, "/") {
 		writeJSONError(w, http.StatusNotFound, "not found")
@@ -365,15 +373,20 @@ func drawQuestions(pool *QuestionPool, rounds []*InterviewRound) map[string]Pool
 	rand.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
 
 	used := make(map[string]bool)
+	// Older pools were stored before generation deduplicated statements, so check the text
+	// too: the same question under two ids must not be drawn twice in one session.
+	usedStatement := make(map[string]bool)
+	normalise := func(s string) string { return strings.Join(strings.Fields(strings.ToLower(s)), " ") }
 	// Only an unused question with the same primitive may fill a round. Falling back to any
 	// primitive produced nonsense such as a behavioral question attached to a review diff.
 	take := func(primitive string) (PoolQuestion, bool) {
 		for _, idx := range order {
 			candidate := pool.Questions[idx]
-			if used[candidate.ID] || candidate.Primitive != primitive {
+			if used[candidate.ID] || candidate.Primitive != primitive || usedStatement[normalise(candidate.Statement)] {
 				continue
 			}
 			used[candidate.ID] = true
+			usedStatement[normalise(candidate.Statement)] = true
 			return candidate, true
 		}
 		return PoolQuestion{}, false

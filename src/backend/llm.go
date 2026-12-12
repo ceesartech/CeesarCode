@@ -5,7 +5,8 @@ package main
 // session has exactly one provider and model.
 //
 // Shapes here are taken from provider documentation, not guessed:
-//   Gemini        native SDK, model.GenerateContent
+//   Gemini        POST {base}/chat/completions on Google's OpenAI-compatible endpoint,
+//                 bearer auth, so the key travels in a header and never in a URL
 //   OpenAI        POST {base}/chat/completions, bearer auth
 //   OpenRouter    same as OpenAI, base https://openrouter.ai/api/v1
 //   Workers AI    POST /accounts/{id}/ai/run/{model}, bearer auth, reply at result.response
@@ -17,15 +18,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
-
-	"github.com/google/generative-ai-go/genai"
-	"google.golang.org/api/option"
 )
 
 // LLMModel is one selectable model. IDs must match the provider's own identifier exactly.
@@ -49,12 +49,17 @@ type LLMProvider struct {
 // which keeps a request from steering inference at an arbitrary endpoint.
 var llmProviders = []LLMProvider{
 	{
-		ID:     "gemini",
-		Label:  "Google AI Studio",
-		Kind:   "gemini",
-		KeyEnv: "GEMINI_API_KEY",
+		// Google documents an OpenAI-compatible endpoint at this base with bearer auth.
+		// Using it keeps the key out of request URLs, which the native SDK put there.
+		ID:      "gemini",
+		Label:   "Google AI Studio",
+		Kind:    "openai",
+		BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+		KeyEnv:  "GEMINI_API_KEY",
 		Models: []LLMModel{
-			{ID: "gemini-2.5-flash", Label: "Gemini 2.5 Flash"},
+			{ID: "gemini-3.6-flash", Label: "Gemini 3.6 Flash"},
+			{ID: "gemini-3.8-flash", Label: "Gemini 3.8 Flash"},
+			{ID: "gemini-4-argon", Label: "Gemini 4 Argon"},
 			{ID: "gemini-2.5-pro", Label: "Gemini 2.5 Pro"},
 		},
 	},
@@ -65,8 +70,9 @@ var llmProviders = []LLMProvider{
 		BaseURL: "https://api.openai.com/v1",
 		KeyEnv:  "OPENAI_API_KEY",
 		Models: []LLMModel{
-			{ID: "gpt-4o-mini", Label: "GPT-4o mini"},
-			{ID: "gpt-4o", Label: "GPT-4o"},
+			{ID: "gpt-6.2-sol", Label: "GPT-6.2 Sol"},
+			{ID: "gpt-6-luna", Label: "GPT-6 Luna"},
+			{ID: "gpt-6.2-astra", Label: "GPT-6.2 Astra"},
 		},
 	},
 	{
@@ -76,9 +82,9 @@ var llmProviders = []LLMProvider{
 		BaseURL: "https://openrouter.ai/api/v1",
 		KeyEnv:  "OPENROUTER_API_KEY",
 		Models: []LLMModel{
-			{ID: "google/gemini-2.5-flash", Label: "Gemini 2.5 Flash"},
-			{ID: "anthropic/claude-sonnet-4", Label: "Claude Sonnet 4"},
-			{ID: "meta-llama/llama-3.3-70b-instruct", Label: "Llama 3.3 70B"},
+			{ID: "google/gemini-4-argon", Label: "Gemini 4 Argon"},
+			{ID: "anthropic/claude-sonnet-4.5", Label: "Claude Sonnet 4.5"},
+			{ID: "anthropic/claude-opus-5", Label: "Claude Opus 5"},
 		},
 	},
 	{
@@ -89,6 +95,7 @@ var llmProviders = []LLMProvider{
 		KeyEnv:  "CLOUDFLARE_API_TOKEN",
 		Models: []LLMModel{
 			{ID: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", Label: "Llama 3.3 70B (fast)"},
+			{ID: "@cf/qwen/qwen3.8-27b", Label: "Qwen 3.8 27B"},
 			{ID: "@cf/meta/llama-3.1-8b-instruct-fp8", Label: "Llama 3.1 8B"},
 		},
 	},
@@ -164,6 +171,9 @@ type llmRequest struct {
 	Prompt      string
 	Temperature float64
 	MaxTokens   int
+	// Candidate marks a call made for the candidate's assistant. Those may use only part of
+	// the per-minute budget, so a busy candidate cannot starve interviewer reviews.
+	Candidate bool
 }
 
 // Untrusted content markers. Candidate-written text is placed between them so the model
@@ -184,6 +194,75 @@ func neutralise(s string) string {
 // noRedirects stops an upstream from steering a request, and its body, to another host.
 func noRedirects(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
+}
+
+// llmBudget caps provider calls per minute across the process, so a client looping on a
+// billed endpoint cannot run up unbounded spend. LLM_MAX_CALLS_PER_MINUTE overrides it.
+var llmBudget = struct {
+	sync.Mutex
+	calls []time.Time
+}{}
+
+func llmCallsPerMinute() int {
+	n := getEnvIntOrDefault("LLM_MAX_CALLS_PER_MINUTE", 30)
+	if n <= 0 {
+		return 30
+	}
+	return n
+}
+
+// errLLMBudget means the rolling minute is full. Callers can tell it apart from a provider
+// failure and answer 429 instead of recording an outage.
+var errLLMBudget = errors.New("LLM rate limit reached; try again in a minute")
+
+// candidateBudget is the share of the per-minute budget the candidate's assistant may use:
+// 75 percent, rounded down so the reserve exists at small budgets, but at least one call so
+// the assistant still works with a budget of one.
+func candidateBudget(total int) int {
+	share := total * 3 / 4
+	if share < 1 {
+		return 1
+	}
+	return share
+}
+
+// takeLLMBudget records one call, or refuses it when the rolling minute is full. Candidate
+// calls are refused earlier, at their share of the budget.
+func takeLLMBudget(now time.Time, candidate bool) error {
+	llmBudget.Lock()
+	defer llmBudget.Unlock()
+	cutoff := now.Add(-time.Minute)
+	kept := llmBudget.calls[:0]
+	for _, t := range llmBudget.calls {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	llmBudget.calls = kept
+	limit := llmCallsPerMinute()
+	if candidate {
+		limit = candidateBudget(limit)
+	}
+	if len(llmBudget.calls) >= limit {
+		return errLLMBudget
+	}
+	llmBudget.calls = append(llmBudget.calls, now)
+	return nil
+}
+
+// scrubCredentials removes every configured provider key from text that is about to be
+// returned or stored. It is the last line of defence for model output that echoes a key in
+// a form the raw-output check did not catch, for example after JSON unescaping.
+func scrubCredentials(s string) string {
+	for i := range llmProviders {
+		if key := os.Getenv(llmProviders[i].KeyEnv); key != "" {
+			s = strings.ReplaceAll(s, key, "[redacted]")
+		}
+	}
+	if account := os.Getenv("CLOUDFLARE_ACCOUNT_ID"); account != "" {
+		s = strings.ReplaceAll(s, account, "[redacted]")
+	}
+	return s
 }
 
 // llmCompleteFn is a variable so tests can stub inference without a network call.
@@ -214,14 +293,15 @@ func llmComplete(providerID, modelID string, req llmRequest) (string, error) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		return "", fmt.Errorf("empty prompt")
 	}
+	if err := takeLLMBudget(time.Now(), req.Candidate); err != nil {
+		return "", err
+	}
 
 	var (
 		out string
 		err error
 	)
 	switch provider.Kind {
-	case "gemini":
-		out, err = geminiComplete(modelID, key, req)
 	case "openai":
 		out, err = openAICompatComplete(provider.BaseURL, modelID, key, req)
 	case "cloudflare":
@@ -244,37 +324,6 @@ func llmComplete(providerID, modelID string, req llmRequest) (string, error) {
 func completeForSession(s *InterviewSession, req llmRequest) (string, error) {
 	providerID, modelID := selectionForSession(s)
 	return llmCompleteFn(providerID, modelID, req)
-}
-
-func geminiComplete(modelID, apiKey string, req llmRequest) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	client, err := genai.NewClient(ctx, option.WithAPIKey(apiKey))
-	if err != nil {
-		return "", fmt.Errorf("gemini client: %w", err)
-	}
-	defer client.Close()
-
-	model := client.GenerativeModel(modelID)
-	if req.System != "" {
-		model.SystemInstruction = &genai.Content{Parts: []genai.Part{genai.Text(req.System)}}
-	}
-	if req.MaxTokens > 0 {
-		model.SetMaxOutputTokens(int32(req.MaxTokens))
-	}
-	resp, err := model.GenerateContent(ctx, genai.Text(req.Prompt))
-	if err != nil {
-		return "", fmt.Errorf("gemini: %w", err)
-	}
-	if len(resp.Candidates) == 0 || resp.Candidates[0].Content == nil {
-		return "", fmt.Errorf("gemini returned no candidates")
-	}
-	var out strings.Builder
-	for _, part := range resp.Candidates[0].Content.Parts {
-		out.WriteString(fmt.Sprintf("%v", part))
-	}
-	return out.String(), nil
 }
 
 func openAICompatComplete(baseURL, modelID, apiKey string, req llmRequest) (string, error) {
@@ -319,7 +368,7 @@ func openAICompatComplete(baseURL, modelID, apiKey string, req llmRequest) (stri
 		return "", fmt.Errorf("read response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("provider returned %d: %s", resp.StatusCode, truncateText(string(payload), 200))
+		return "", fmt.Errorf("provider returned HTTP %d", resp.StatusCode)
 	}
 
 	var parsed struct {
@@ -376,7 +425,7 @@ func cloudflareComplete(provider *LLMProvider, modelID, apiKey string, req llmRe
 		return "", fmt.Errorf("read response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("provider returned %d: %s", resp.StatusCode, truncateText(string(payload), 200))
+		return "", fmt.Errorf("provider returned HTTP %d", resp.StatusCode)
 	}
 
 	// Workers AI returns result.response for text models. Some models return an

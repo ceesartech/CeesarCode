@@ -32,6 +32,12 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 10;
 const DEFAULT_MEMORY_MB: u64 = 256;
+/// Reserved at the end of a whole-job deadline so container kill and removal
+/// finish before the caller's backstop terminates the executor process.
+const DEADLINE_CLEANUP_MARGIN: Duration = Duration::from_secs(5);
+/// Bound each Docker cleanup invocation (`docker kill`, `docker rm -f`) so a wedged
+/// daemon cannot hang the watchdog past the whole-job deadline.
+const CLEANUP_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 struct Job {
@@ -48,6 +54,9 @@ struct Job {
     stdin: String,
     #[serde(default)]
     timeout_seconds: u64,
+    /// Whole-job wall-clock budget in seconds. 0 means no whole-job deadline.
+    #[serde(default)]
+    deadline_seconds: u64,
     #[serde(default)]
     memory_mb: u64,
     /// CPU limit for the sandbox.
@@ -403,6 +412,58 @@ fn read_capped<R: Read>(mut r: R) -> String {
     String::from_utf8_lossy(&kept).to_string()
 }
 
+/// Spawn `program` with `args` (stdout/stderr suppressed) and wait up to `timeout`.
+/// Returns `true` if the child exited with a zero status, `false` on non-zero exit,
+/// spawn failure, or timeout (after killing and reaping the child).
+fn run_command_with_timeout(program: &str, args: &[&str], timeout: Duration) -> bool {
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "executor: failed to spawn {program} {}: {err}",
+                args.join(" ")
+            );
+            return false;
+        }
+    };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    eprintln!(
+                        "executor: {} {} timed out after {}ms; killing",
+                        program,
+                        args.join(" "),
+                        timeout.as_millis()
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+            Err(err) => {
+                eprintln!(
+                    "executor: error waiting on {program} {}: {err}",
+                    args.join(" ")
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 fn run_container(
     argv: Vec<String>,
     stdin_data: &str,
@@ -450,19 +511,14 @@ fn run_container(
         match done_rx.recv_timeout(timeout) {
             Ok(()) => false,
             Err(_) => {
-                let _ = Command::new(&docker)
-                    .args(["kill", &name])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                let _ =
+                    run_command_with_timeout(&docker, &["kill", &name], CLEANUP_COMMAND_TIMEOUT);
                 for attempt in 0..3 {
-                    let removed = Command::new(&docker)
-                        .args(["rm", "-f", &name])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
+                    let removed = run_command_with_timeout(
+                        &docker,
+                        &["rm", "-f", &name],
+                        CLEANUP_COMMAND_TIMEOUT,
+                    );
                     if removed {
                         break;
                     }
@@ -638,7 +694,39 @@ fn container_name_for(submission_id: &str, index: usize) -> String {
     format!("cq-{safe}-{index}")
 }
 
+fn remaining_budget(deadline: Option<Instant>, now: Instant) -> Option<Duration> {
+    deadline.map(|d| d.saturating_duration_since(now))
+}
+
+/// Compute the timeout for the next container given the per-case limit, the remaining
+/// whole-job budget (`None` when unbounded), and the cleanup margin. Returns `None`
+/// when the remaining budget cannot accommodate a container run plus `margin`.
+fn case_timeout(
+    per_case: Duration,
+    remaining: Option<Duration>,
+    margin: Duration,
+) -> Option<Duration> {
+    match remaining {
+        None => Some(per_case),
+        Some(rem) => {
+            let usable = rem.checked_sub(margin)?;
+            if usable.is_zero() {
+                None
+            } else {
+                Some(per_case.min(usable))
+            }
+        }
+    }
+}
+
 fn execute(job: &Job) -> Result<ExecutionResult> {
+    let job_started = Instant::now();
+    let deadline = if job.deadline_seconds == 0 {
+        None
+    } else {
+        Some(job_started + Duration::from_secs(job.deadline_seconds))
+    };
+
     let spec = lang_spec(&job.language)
         .ok_or_else(|| anyhow!("Unsupported language: {}", job.language))?;
 
@@ -672,9 +760,9 @@ fn execute(job: &Job) -> Result<ExecutionResult> {
     let sandbox = SandboxSpec::from_job(job, &submission_dir, memory_mb);
 
     if job.mode == "run" {
-        return run_mode(job, &spec, &sandbox, &submission_dir, timeout);
+        return run_mode(job, &spec, &sandbox, &submission_dir, timeout, deadline);
     }
-    judge_mode(job, &spec, &sandbox, &submission_dir, timeout)
+    judge_mode(job, &spec, &sandbox, &submission_dir, timeout, deadline)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -684,13 +772,33 @@ fn run_mode(
     sandbox: &SandboxSpec,
     submission_dir: &Path,
     timeout: Duration,
+    deadline: Option<Instant>,
 ) -> Result<ExecutionResult> {
+    let run_timeout = match case_timeout(
+        timeout,
+        remaining_budget(deadline, Instant::now()),
+        DEADLINE_CLEANUP_MARGIN,
+    ) {
+        Some(t) => t,
+        None => {
+            return Ok(ExecutionResult {
+                verdict: "Time Limit Exceeded".into(),
+                tests: vec![TestResult {
+                    name: "run".into(),
+                    status: "TLE".into(),
+                    time_ms: 0,
+                    message: "Job deadline exceeded".into(),
+                }],
+                ..Default::default()
+            });
+        }
+    };
     if spec.sql {
         stage_problem_data(&job.problem_bundle, submission_dir)?;
     }
     let name = container_name_for(&job.submission_id, 0);
     let argv = docker_argv(sandbox, &name, spec.cmd);
-    let out = run_container(argv, &job.stdin, timeout, &name)?;
+    let out = run_container(argv, &job.stdin, run_timeout, &name)?;
 
     let verdict = if out.timed_out {
         "Time Limit Exceeded"
@@ -712,7 +820,7 @@ fn run_mode(
             },
             time_ms: out.elapsed_ms,
             message: if out.timed_out {
-                format!("Killed after {}s", timeout.as_secs())
+                format!("Killed after {}s", run_timeout.as_secs())
             } else {
                 out.stderr.clone()
             },
@@ -726,12 +834,9 @@ fn run_mode(
 /// Locate the test directory. Most problems keep it at `<bundle>/public`; SQL problems
 /// keep it at `<bundle>/sql/public`.
 fn resolve_public(bundle: &Path) -> Option<PathBuf> {
-    for candidate in [bundle.join("public"), bundle.join("sql").join("public")] {
-        if candidate.is_dir() {
-            return Some(candidate);
-        }
-    }
-    None
+    [bundle.join("public"), bundle.join("sql").join("public")]
+        .into_iter()
+        .find(|candidate| candidate.is_dir())
 }
 
 fn error_result(message: &str) -> ExecutionResult {
@@ -765,6 +870,26 @@ fn stage_problem_data(problem_bundle: &str, submission_dir: &Path) -> Result<()>
     Ok(())
 }
 
+fn verdict_rank(verdict: &str) -> u8 {
+    match verdict {
+        "Error" => 3,
+        "Time Limit Exceeded" => 2,
+        "Rejected" => 1,
+        _ => 0,
+    }
+}
+
+/// Keep the worst verdict seen so far. An infrastructure failure (`Error`) must never
+/// be masked by a later case failure or whole-job deadline, while preserving the
+/// existing `Time Limit Exceeded > Rejected > Accepted` ordering for non-Error verdicts.
+fn worse_verdict(current: &'static str, next: &'static str) -> &'static str {
+    if verdict_rank(next) > verdict_rank(current) {
+        next
+    } else {
+        current
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn judge_mode(
     job: &Job,
@@ -772,6 +897,7 @@ fn judge_mode(
     sandbox: &SandboxSpec,
     submission_dir: &Path,
     timeout: Duration,
+    deadline: Option<Instant>,
 ) -> Result<ExecutionResult> {
     let public = match resolve_public(Path::new(&job.problem_bundle)) {
         Some(p) => p,
@@ -850,6 +976,26 @@ fn judge_mode(
     let mut verdict = "Accepted";
 
     for (index, (name, input_path, expected_path)) in cases.iter().enumerate() {
+        let case_budget = match case_timeout(
+            timeout,
+            remaining_budget(deadline, Instant::now()),
+            DEADLINE_CLEANUP_MARGIN,
+        ) {
+            Some(t) => t,
+            None => {
+                for (rem_name, _, _) in &cases[index..] {
+                    results.push(TestResult {
+                        name: rem_name.clone(),
+                        status: "TLE".into(),
+                        time_ms: 0,
+                        message: "Job deadline exceeded; test case not run".into(),
+                    });
+                }
+                verdict = worse_verdict(verdict, "Time Limit Exceeded");
+                break;
+            }
+        };
+
         let stdin_data = match input_path {
             Some(p) => std::fs::read_to_string(p).unwrap_or_default(),
             None => String::new(),
@@ -864,23 +1010,23 @@ fn judge_mode(
                     time_ms: 0,
                     message: "Expected output file missing".into(),
                 });
-                verdict = "Error";
+                verdict = worse_verdict(verdict, "Error");
                 continue;
             }
         };
 
         let container = container_name_for(&job.submission_id, index);
         let argv = docker_argv(sandbox, &container, spec.cmd);
-        let out = run_container(argv, &stdin_data, timeout, &container)?;
+        let out = run_container(argv, &stdin_data, case_budget, &container)?;
 
         if out.timed_out {
             results.push(TestResult {
                 name: name.clone(),
                 status: "TLE".into(),
                 time_ms: out.elapsed_ms,
-                message: format!("Killed after {}s", timeout.as_secs()),
+                message: format!("Killed after {}s", case_budget.as_secs()),
             });
-            verdict = "Rejected";
+            verdict = worse_verdict(verdict, "Rejected");
             continue;
         }
         if out.exit_code != 0 {
@@ -890,7 +1036,7 @@ fn judge_mode(
                 time_ms: out.elapsed_ms,
                 message: format!("Runtime error: {}", out.stderr.trim()),
             });
-            verdict = "Rejected";
+            verdict = worse_verdict(verdict, "Rejected");
             continue;
         }
         let passed = match evaluator.as_str() {
@@ -899,7 +1045,26 @@ fn judge_mode(
                 let dir = checker_dir
                     .as_deref()
                     .ok_or_else(|| anyhow!("checker dir missing"))?;
-                match run_checker(sandbox, dir, &expected, &out.stdout, timeout) {
+                let checker_budget = match case_timeout(
+                    timeout,
+                    remaining_budget(deadline, Instant::now()),
+                    DEADLINE_CLEANUP_MARGIN,
+                ) {
+                    Some(t) => t,
+                    None => {
+                        for (rem_name, _, _) in &cases[index..] {
+                            results.push(TestResult {
+                                name: rem_name.clone(),
+                                status: "TLE".into(),
+                                time_ms: 0,
+                                message: "Job deadline exceeded; test case not run".into(),
+                            });
+                        }
+                        verdict = worse_verdict(verdict, "Time Limit Exceeded");
+                        break;
+                    }
+                };
+                match run_checker(sandbox, dir, &expected, &out.stdout, checker_budget) {
                     Ok(report) => report.ok,
                     Err(err) => {
                         results.push(TestResult {
@@ -908,7 +1073,7 @@ fn judge_mode(
                             time_ms: out.elapsed_ms,
                             message: format!("Checker failed: {err}"),
                         });
-                        verdict = "Error";
+                        verdict = worse_verdict(verdict, "Error");
                         continue;
                     }
                 }
@@ -939,7 +1104,7 @@ fn judge_mode(
                 time_ms: out.elapsed_ms,
                 message,
             });
-            verdict = "Rejected";
+            verdict = worse_verdict(verdict, "Rejected");
         }
     }
 
@@ -1241,5 +1406,117 @@ mod tests {
         let big = "x".repeat(MAX_OUTPUT_BYTES * 2);
         let out = read_capped(big.as_bytes());
         assert_eq!(out.len(), MAX_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn case_timeout_plenty_and_tight_and_exhausted_and_unbounded() {
+        let per_case = Duration::from_secs(10);
+        let margin = Duration::from_secs(5);
+
+        // Budget plenty: per-case limit wins.
+        assert_eq!(
+            case_timeout(per_case, Some(Duration::from_secs(100)), margin),
+            Some(Duration::from_secs(10))
+        );
+
+        // Budget tight: clamped to remaining - margin.
+        assert_eq!(
+            case_timeout(per_case, Some(Duration::from_secs(8)), margin),
+            Some(Duration::from_secs(3))
+        );
+
+        // Budget exhausted at exact margin: no usable time left.
+        assert_eq!(
+            case_timeout(per_case, Some(Duration::from_secs(5)), margin),
+            None
+        );
+
+        // Budget below margin: must not underflow, returns None.
+        assert_eq!(
+            case_timeout(per_case, Some(Duration::from_secs(2)), margin),
+            None
+        );
+        assert_eq!(case_timeout(per_case, Some(Duration::ZERO), margin), None);
+
+        // Deadline 0 (unbounded): per-case limit is unchanged.
+        assert_eq!(case_timeout(per_case, None, margin), Some(per_case));
+    }
+
+    #[test]
+    fn job_deserializes_without_deadline_seconds() {
+        let json = r#"{
+            "submission_id": "sub-1",
+            "submission_dir": "/runtime/sub-1",
+            "language": "python"
+        }"#;
+        let job: Job = serde_json::from_str(json).unwrap();
+        assert_eq!(job.deadline_seconds, 0);
+
+        let json_with_deadline = r#"{
+            "submission_id": "sub-2",
+            "submission_dir": "/runtime/sub-2",
+            "language": "python",
+            "deadline_seconds": 300
+        }"#;
+        let job2: Job = serde_json::from_str(json_with_deadline).unwrap();
+        assert_eq!(job2.deadline_seconds, 300);
+    }
+
+    #[test]
+    fn worse_verdict_preserves_error_and_non_error_precedence() {
+        // Error must never be downgraded by any other verdict.
+        assert_eq!(worse_verdict("Error", "Time Limit Exceeded"), "Error");
+        assert_eq!(worse_verdict("Error", "Rejected"), "Error");
+        assert_eq!(worse_verdict("Error", "Accepted"), "Error");
+        assert_eq!(worse_verdict("Error", "Error"), "Error");
+
+        // Error must upgrade every non-Error verdict.
+        assert_eq!(worse_verdict("Accepted", "Error"), "Error");
+        assert_eq!(worse_verdict("Rejected", "Error"), "Error");
+        assert_eq!(worse_verdict("Time Limit Exceeded", "Error"), "Error");
+
+        // Existing non-Error ordering: Time Limit Exceeded > Rejected > Accepted.
+        assert_eq!(
+            worse_verdict("Accepted", "Time Limit Exceeded"),
+            "Time Limit Exceeded"
+        );
+        assert_eq!(
+            worse_verdict("Rejected", "Time Limit Exceeded"),
+            "Time Limit Exceeded"
+        );
+        assert_eq!(
+            worse_verdict("Time Limit Exceeded", "Rejected"),
+            "Time Limit Exceeded"
+        );
+        assert_eq!(
+            worse_verdict("Time Limit Exceeded", "Accepted"),
+            "Time Limit Exceeded"
+        );
+        assert_eq!(worse_verdict("Accepted", "Rejected"), "Rejected");
+        assert_eq!(worse_verdict("Rejected", "Accepted"), "Rejected");
+        assert_eq!(worse_verdict("Accepted", "Accepted"), "Accepted");
+    }
+
+    #[test]
+    fn run_command_with_timeout_bounds_slow_command_and_passes_fast_command() {
+        assert!(run_command_with_timeout(
+            "true",
+            &[],
+            Duration::from_secs(2)
+        ));
+        assert!(!run_command_with_timeout(
+            "false",
+            &[],
+            Duration::from_secs(2)
+        ));
+
+        let started = Instant::now();
+        let ok = run_command_with_timeout("sleep", &["5"], Duration::from_millis(100));
+        let elapsed = started.elapsed();
+        assert!(!ok, "timed-out command must return false");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timed-out sleep took too long: {elapsed:?}"
+        );
     }
 }

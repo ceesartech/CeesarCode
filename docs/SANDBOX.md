@@ -12,6 +12,7 @@ host
       └── starts, per submission:
            sandbox container             <-- untrusted: runs candidate code
              --network=none
+             --log-driver=none
              --read-only
              --cap-drop=ALL
              --security-opt=no-new-privileges
@@ -20,6 +21,12 @@ host
              --cpus=1
              tmpfs /tmp (64m)
              -v ceesarcode-runtime:/runtime   (the only writable path)
+             --mount .../data readonly at /data   (modeling rounds only)
+
+           checker container            <-- trusted checker, separate run
+             same flags as above
+             --mount .../<subid>.checker readonly at /check
+             no /runtime and no /data
 ```
 
 The **app container is trusted**. It holds the Docker socket, so anything that can run
@@ -39,23 +46,65 @@ host, which is why the recommended deployment is a dedicated machine, not a shar
 | Control | Mechanism | Where |
 | --- | --- | --- |
 | No network | `--network=none` | `executor/src/main.rs` `docker_argv` |
+| No persisted container logs | `--log-driver=none` | same |
 | Read-only root filesystem | `--read-only` + `tmpfs /tmp` | same |
 | Memory cap | `--memory` and `--memory-swap` | same |
 | Process cap (fork bombs) | `--pids-limit=128` | same |
 | CPU cap | `--cpus=1` | same |
 | No privilege escalation | `--cap-drop=ALL --security-opt=no-new-privileges` | same |
-| Wall-clock timeout | watchdog kills the container by name | `run_container` |
+| Wall-clock timeout | watchdog runs `docker kill`, then `docker rm -f` with 3 attempts | `run_container` |
 | Output flood | stdout/stderr capped at 64 KiB, rest drained | `read_capped` |
 | Path escape | `submission_dir` must resolve inside the runtime volume | `validate_under_runtime` |
-| Answer leakage | expected `.out` files never enter the sandbox | `stage_inputs` |
-| Concurrent limits | one container per test case, sequential | `judge_mode` |
-| Cross-submission reads | the mount is scoped to this job via `volume-subpath` | `SandboxSpec` |
+| Answer leakage | expected `.out` files never enter the candidate container | `stage_inputs`, `run_checker` |
+| Checker isolation | the checker, expected output, and actual output live in a sibling `<subid>.checker` directory mounted read-only at `/check` into the checker container only | `sibling_dir`, `run_checker` |
+| Cross-submission reads | the mount is scoped to this job via `volume-subpath`; only the exact value `CQ_SANDBOX_SCOPE=volume` widens it | `SandboxSpec`, `resolve_scope` |
+| Dataset tampering | the staged dataset is a sibling `<subid>.dataset` directory mounted `readonly` at `/data`, with no writable alias | `docker_argv` |
+| Concurrent limits | one container per test case, run sequentially | `judge_mode` |
 | Deterministic numerics | `OMP`/`OPENBLAS`/`MKL`/`NUMEXPR` pinned to 1, `PYTHONHASHSEED=0` | `docker_argv` |
-| Dataset tampering | the staged dataset is mounted `readonly` at `/data` | `docker_argv` |
 
 The timeout is enforced by killing the **container**, not just the Docker client, so a
 submission cannot outlive its budget. `EXECUTION_TIMEOUT_SECONDS` and `MAX_MEMORY_MB`
 are read by the backend and passed in the job.
+
+## Mount scope
+
+The runtime volume is shared by every submission, so what gets mounted matters as much as
+the container flags.
+
+`CQ_SANDBOX_SCOPE` has two recognised values:
+
+| Value | Effect |
+| --- | --- |
+| `job` (default) | `--mount type=volume,source=<volume>,target=/runtime,volume-subpath=<subid>` so the container sees only this submission. |
+| `volume` | `-v <volume>:/runtime`, the whole volume, which restores cross-submission reads. |
+
+Only the exact string `volume` widens the mount. Any other value, including `VOLUME`,
+`vol`, and an empty string, logs `unrecognised CQ_SANDBOX_SCOPE` and behaves as `job`, so
+a typo cannot silently remove the isolation. `volume` exists only for container engines
+without volume subpath support.
+
+## Checker isolation
+
+A metric or benchmark round is graded by the problem's trusted checker, which reads the
+private expected output. It never runs next to the candidate:
+
+1. The executor copies `<bundle>/checker/checker.py` into a fresh sibling directory,
+   `<runtime>/<subid>.checker`, created with `create_dir` so a leftover directory is an
+   error rather than a stale reuse.
+2. After the candidate container exits, it writes `expected.out` and `actual.out` into
+   that same directory.
+3. It starts a second container whose only volume mount is
+   `type=volume,source=<volume>,target=/check,volume-subpath=<subid>.checker,readonly`,
+   with working directory `/check` and no `/runtime` and no `/data`.
+4. The directory is removed when the job ends.
+
+Because the sibling directory is outside the submission directory and is never mounted
+into the candidate container, a submission cannot read the expected output, cannot
+replace `checker.py`, and cannot pre-plant a file the checker would trust.
+
+A checker that crashes, times out, or prints something other than JSON is reported as an
+infrastructure error (`status: "IE"`, verdict `Error`), not as a wrong answer, so a broken
+fixture does not silently become a failed candidate.
 
 ## Resource profiles
 
@@ -78,21 +127,80 @@ How a submission is compared to expected output is chosen by the `evaluator` fie
 | Evaluator | Behaviour |
 | --- | --- |
 | `exact` | Trimmed string equality. |
-| `numeric` | Every token must parse as a float and match within `1e-4` relative or absolute. A different token count is a failure. |
+| `numeric` | Every token must parse as a float and match within `1e-4` relative or absolute. A different token count is a failure, and a non-finite value (`nan`, `inf`) never matches, so a submission cannot pass by printing `nan`. |
 | `metric` | Runs the problem's trusted checker after the submission exits and reads its JSON verdict. |
 | `benchmark` | Same checker protocol, used for latency and memory bands. |
 
 The checker lives at `<bundle>/checker/checker.py` and is invoked as
-`checker.py --expected <path> --actual <path>`, printing
-`{"ok": bool, "score": float, "message": str, "flags": [str]}`. It runs in its own
-short-lived container because it reads the private expected output.
+`python3 /check/checker.py --expected /check/expected.out --actual /check/actual.out`,
+printing `{"ok": bool, "score": float, "message": str, "flags": [str]}`. It runs in its
+own short-lived container because it reads the private expected output; see
+[Checker isolation](#checker-isolation).
 
 ## Datasets
 
-A modeling round may set `datasetDir`. The executor copies that tree into the job
-directory and mounts it at `/data` with `readonly`, so the candidate cannot edit the
-source copy and the mount needs no host path. Because the copy is per job, a tampered
+A modeling round may set `datasetDir`. The executor copies that tree into a sibling
+directory, `<runtime>/<subid>.dataset`, and mounts it read-only:
+
+```
+--mount type=volume,source=<volume>,target=/data,volume-subpath=<subid>.dataset,readonly
+```
+
+Two things follow from that layout. The candidate can read the dataset at `/data` and
+cannot write to it, and there is no writable alias for it under the submission directory,
+so the older `/runtime/dataset` path no longer exists. The copy is per job, so a tampered
 copy has no effect on grading: the private holdout is staged fresh for each judge run.
+The directory is removed when the job ends.
+
+## Container logging
+
+Every sandbox and checker container runs with `--log-driver=none`. Without it the daemon
+keeps stdout and stderr per container, and a submission that floods output would grow the
+daemon's log store without bound, outside the 64 KiB cap the executor applies to what it
+reads. The executor still reads both streams itself, so a judged round keeps the output
+it needs while the daemon keeps nothing.
+
+## Timeout cleanup
+
+A container that outlives its budget is not merely abandoned. The watchdog in
+`run_container`:
+
+1. waits on a channel that the normal exit signals;
+2. on timeout, runs `docker kill <name>` so the process tree dies even if the client is
+   stuck;
+3. runs `docker rm -f <name>` and retries up to three times with a 200 ms pause, so a
+   container that is slow to release its mount does not linger;
+4. marks the result `timed_out`, which the caller turns into a time-limit verdict.
+
+The container name is derived from the submission id and sanitized to alphanumerics and
+hyphens, so a hostile id cannot inject flags through `--name`.
+
+## Whole-job deadline
+
+Judging starts one container per test case, so a per-case timeout alone cannot bound a
+job. The backend sends `deadline_seconds` with every job (300 by default for judging,
+the run timeout plus 15 for a run), and the executor enforces it:
+
+1. the clock starts when the job starts, and 5 seconds (`DEADLINE_CLEANUP_MARGIN`) are
+   held back so container removal finishes inside the budget;
+2. each case's container timeout is the smaller of its own limit and what remains of the
+   budget after the margin (`case_timeout`);
+3. when too little remains to start a case, no further containers start: every remaining
+   case is reported as `TLE` with the message `Job deadline exceeded; test case not run`,
+   and the verdict is `Time Limit Exceeded`. Cases that did run are cleaned up as usual.
+
+The overall verdict only ever gets worse, in the order `Accepted`, `Rejected`,
+`Time Limit Exceeded`, `Error` (`worse_verdict`). An infrastructure `Error`, such as a
+missing expected output, is therefore never replaced by a later time limit or wrong
+answer, and the backend refuses to score any result containing an `IE` case.
+
+Every `docker kill` and `docker rm -f` used for cleanup is bounded by
+`CLEANUP_COMMAND_TIMEOUT` (10 seconds per attempt), so a wedged Docker daemon cannot hold
+the executor past its deadline.
+
+A job JSON without `deadline_seconds`, or with `0`, has no whole-job deadline. The
+backend's process watchdog fires 30 seconds after the deadline, and only matters if the
+Docker client itself wedges.
 
 ## Answer leakage
 
@@ -122,8 +230,10 @@ make test               # executor and backend unit tests
 
 Unit tests cover the argv construction (so a flag cannot silently disappear), path
 escape rejection, output truncation, container-name sanitization, the SQL fixture
-layout, numeric tolerance, job-scoped mounts, the read-only dataset mount, and BLAS
-thread pinning. They do not start a container, so they pass without a Docker daemon.
+layout, numeric tolerance including non-finite rejection, job-scoped mounts, the
+read-only dataset mount with no writable alias, the checker-only `/check` mount, the
+`CQ_SANDBOX_SCOPE` value handling, and BLAS thread pinning. They do not start a
+container, so they pass without a Docker daemon.
 
 An end-to-end check requires a running Docker daemon:
 
@@ -142,6 +252,9 @@ curl -s localhost:8080/api/run -d '{"language":"python","files":{"Main.py":"whil
 - Language toolchains share one image, so the image is large (multi-GB). This is the
   deliberate trade for a single clone-and-run build.
 - `CQ_SANDBOX_SCOPE=volume` restores the older whole-volume mount for Docker versions
-  without `volume-subpath`. It also restores cross-submission reads, so leave it unset.
+  without `volume-subpath`. It also restores cross-submission reads, so the backend
+  refuses to start with it while `CQ_INTERVIEWER_TOKEN` is set; only local practice mode
+  may use it. Only that exact value does it; any other value behaves as `job`. See
+  [the decision record](decisions/2026-12-12-interview-transport-isolation-and-quota.md).
 - The ML image is optional and adds several GB. Only rounds with `sandboxProfile:
   "modeling"` need it; building it is not required to run practice mode.
