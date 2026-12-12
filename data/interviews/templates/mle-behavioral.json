@@ -1,0 +1,16 @@
+{
+  "id": "mle-behavioral",
+  "title": "Behavioral & Product Judgment",
+  "primitive": "behavioral",
+  "durationMinutes": 15,
+  "weight": 10,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Describe a machine learning project where offline metrics looked strong but online or production performance disappointed. Explain how you diagnosed the gap, aligned with product or engineering partners, and decided whether to iterate, simplify to a baseline, or roll back.",
+  "evaluator": "none",
+  "rubric": [
+    "Pragmatic baseline shipping",
+    "Cross-team alignment",
+    "Post-launch iteration"
+  ]
+}

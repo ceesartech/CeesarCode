@@ -1,0 +1,18 @@
+{
+  "id": "quant-research-backtest-review",
+  "title": "Backtest & Research Review",
+  "primitive": "review",
+  "durationMinutes": 25,
+  "weight": 10,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Review a research notebook diff that reports a high-Sharpe daily equities strategy. Identify lookahead bugs (negative return shifts, full-sample volatility scaling), survivorship bias, missing transaction cost assumptions, and incorrect annualization. Rank the defects by severity and state the exact checks needed before trusting any result.",
+  "evaluator": "none",
+  "rubric": [
+    "Detecting lookahead bias",
+    "Prioritizing fatal flaws",
+    "Statistical inference critique"
+  ],
+  "privateFixture": "quant-research-backtest-review/v1",
+  "reviewDiff": "review.diff"
+}

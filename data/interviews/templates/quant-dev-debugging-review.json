@@ -1,0 +1,17 @@
+{
+  "id": "quant-dev-debugging-review",
+  "title": "Debugging & Performance Review",
+  "primitive": "debug",
+  "durationMinutes": 30,
+  "weight": 15,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "A portfolio PnL aggregator suffers from catastrophic floating-point cancellation when summing large offsetting trades with small residuals. Replace naive accumulation with Kahan compensated summation so low-order precision is preserved. Input: line 1 contains integer n; line 2 contains n space-separated floats. Output: print the compensated sum formatted to 6 decimal places.",
+  "privateFixture": "quant-dev-debugging-review/v1",
+  "evaluator": "exact",
+  "rubric": [
+    "Profiling and root cause",
+    "Precision and safety fix",
+    "Regression verification"
+  ]
+}

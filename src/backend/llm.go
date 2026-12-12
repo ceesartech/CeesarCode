@@ -169,6 +169,16 @@ type llmRequest struct {
 // llmCompleteFn is a variable so tests can stub inference without a network call.
 var llmCompleteFn = llmComplete
 
+// redactKey removes a credential from a message. Provider SDKs put the key in the request
+// URL, and Go's transport errors quote that URL, so an unsanitised error can carry the key
+// into an API response and into the persisted session file.
+func redactKey(message, key string) string {
+	if key == "" {
+		return message
+	}
+	return strings.ReplaceAll(message, key, "[redacted]")
+}
+
 func llmComplete(providerID, modelID string, req llmRequest) (string, error) {
 	provider := findProvider(providerID)
 	if provider == nil {
@@ -185,16 +195,29 @@ func llmComplete(providerID, modelID string, req llmRequest) (string, error) {
 		return "", fmt.Errorf("empty prompt")
 	}
 
+	var (
+		out string
+		err error
+	)
 	switch provider.Kind {
 	case "gemini":
-		return geminiComplete(modelID, key, req)
+		out, err = geminiComplete(modelID, key, req)
 	case "openai":
-		return openAICompatComplete(provider.BaseURL, modelID, key, req)
+		out, err = openAICompatComplete(provider.BaseURL, modelID, key, req)
 	case "cloudflare":
-		return cloudflareComplete(provider, modelID, key, req)
+		out, err = cloudflareComplete(provider, modelID, key, req)
 	default:
 		return "", fmt.Errorf("unsupported provider kind %q", provider.Kind)
 	}
+	if err != nil {
+		// One scrubbing point for every provider, so no caller has to remember.
+		return "", fmt.Errorf("%s", redactKey(err.Error(), key))
+	}
+	// A hostile or misconfigured upstream could echo the credential back in its output.
+	if strings.Contains(out, key) {
+		return "", fmt.Errorf("provider echoed a credential in its response; response discarded")
+	}
+	return out, nil
 }
 
 // completeForSession is the single call site every feature should use.

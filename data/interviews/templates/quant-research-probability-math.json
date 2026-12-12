@@ -1,0 +1,16 @@
+{
+  "id": "quant-research-probability-math",
+  "title": "Probability, Statistics & Math",
+  "primitive": "written",
+  "durationMinutes": 40,
+  "weight": 20,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Derive the distribution and variance of a finite-sample ordinary least squares estimator under autocorrelated residuals, and explain when standard t-statistics overstate significance. State all regularity assumptions explicitly, show key steps in your derivation, and provide boundary sanity checks (zero correlation vs. unit-root limit).",
+  "evaluator": "none",
+  "rubric": [
+    "Explicit assumptions",
+    "Derivation rigor",
+    "Boundary and sanity checks"
+  ]
+}

@@ -540,7 +540,15 @@ func handleInterviewsRoot(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
 		Status:         "active",
 	}
+	seenRound := make(map[string]bool, len(track.Rounds))
 	for _, rid := range track.Rounds {
+		// Two rounds sharing an id would make findRound reach only the first, leaving the
+		// second permanently pending and blocking completion.
+		if seenRound[rid] {
+			writeJSONError(w, http.StatusInternalServerError, "track repeats template: "+rid)
+			return
+		}
+		seenRound[rid] = true
 		tmpl, ok := templates[rid]
 		if !ok {
 			writeJSONError(w, http.StatusInternalServerError, "track references missing template: "+rid)
@@ -623,7 +631,9 @@ func handleInterviewRoutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Round commands: rounds/{rid}/{action}
-	if len(parts) == 6 && parts[1] == "rounds" && parts[3] == "assistant" && r.Method == http.MethodPost {
+	// Assistant commands: rounds/{rid}/assistant/{messages|decisions}. The path after the
+	// prefix splits into five segments, not six.
+	if len(parts) == 5 && parts[1] == "rounds" && parts[3] == "assistant" && r.Method == http.MethodPost {
 		switch parts[4] {
 		case "messages":
 			handleAssistantMessage(w, r, id, parts[2])
@@ -1153,9 +1163,17 @@ func handleRoundFinish(w http.ResponseWriter, r *http.Request, id, rid string) {
 		return
 	}
 
+	// Freeze anything already past its deadline first, so a finish that arrives late gets
+	// the frozen artifact rather than replacing it with fresher work.
+	persistDeadlineFreezes(s, enforceDeadlines(s))
+
 	if round.Status == roundFrozen {
 		hydrateClock(s)
 		writeJSON(w, http.StatusOK, map[string]interface{}{"session": s, "round": round})
+		return
+	}
+	if round.Status != roundActive {
+		writeJSONError(w, http.StatusConflict, "round is not active")
 		return
 	}
 
@@ -1308,6 +1326,11 @@ func judgeFrozen(round *InterviewRound) (*InterviewVerdict, error) {
 	}
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return nil, fmt.Errorf("invalid judge response: %w", err)
+	}
+	// An infrastructure failure (a missing fixture, a broken sandbox) must not enter the
+	// score as failed candidate tests. Report it so the round stays pending with a flag.
+	if raw.Verdict == "Error" {
+		return nil, fmt.Errorf("judge reported an infrastructure error")
 	}
 
 	v := &InterviewVerdict{Verdict: raw.Verdict, Total: len(raw.Tests)}
@@ -1749,13 +1772,18 @@ func parseRatingJSON(raw string) (map[string]int, string, error) {
 		return nil, "", fmt.Errorf("no JSON object in model reply")
 	}
 	var parsed struct {
-		Outcome      int    `json:"outcome"`
-		Reasoning    int    `json:"reasoning"`
-		Verification int    `json:"verification"`
+		Outcome      *int   `json:"outcome"`
+		Reasoning    *int   `json:"reasoning"`
+		Verification *int   `json:"verification"`
 		Notes        string `json:"notes"`
 	}
 	if err := json.Unmarshal([]byte(raw[start:end+1]), &parsed); err != nil {
 		return nil, "", fmt.Errorf("model reply is not valid JSON: %w", err)
+	}
+	// A missing dimension must not be read as an explicit zero, or a truncated reply would
+	// silently lower a candidate's score instead of leaving the round pending.
+	if parsed.Outcome == nil || parsed.Reasoning == nil || parsed.Verification == nil {
+		return nil, "", fmt.Errorf("model reply is missing one or more dimensions")
 	}
 	clamp := func(v int) int {
 		if v < 0 {
@@ -1767,9 +1795,9 @@ func parseRatingJSON(raw string) (map[string]int, string, error) {
 		return v
 	}
 	return map[string]int{
-		"outcome":      clamp(parsed.Outcome),
-		"reasoning":    clamp(parsed.Reasoning),
-		"verification": clamp(parsed.Verification),
+		"outcome":      clamp(*parsed.Outcome),
+		"reasoning":    clamp(*parsed.Reasoning),
+		"verification": clamp(*parsed.Verification),
 	}, strings.TrimSpace(parsed.Notes), nil
 }
 

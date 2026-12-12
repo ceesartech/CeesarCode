@@ -1,0 +1,21 @@
+{
+  "id": "mle-system-design",
+  "title": "ML System Design",
+  "primitive": "design",
+  "durationMinutes": 45,
+  "weight": 20,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Design a real-time fraud scoring and feature-serving platform for card transactions with a 50 ms p99 latency budget. Cover problem and label framing (delayed chargebacks), offline/online feature parity to prevent train-serve skew, fallback behavior under feature store degradation, and drift monitoring.",
+  "evaluator": "none",
+  "rubric": [
+    "Problem and label framing",
+    "Train-serve skew prevention",
+    "Serving latency and drift"
+  ],
+  "sections": [
+    "Problem framing and labels",
+    "Features and offline/online parity",
+    "Serving, monitoring and drift"
+  ]
+}

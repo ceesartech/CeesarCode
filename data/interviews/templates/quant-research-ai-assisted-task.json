@@ -1,0 +1,19 @@
+{
+  "id": "quant-research-ai-assisted-task",
+  "title": "AI-Assisted Research Task",
+  "primitive": "modeling",
+  "durationMinutes": 40,
+  "weight": 15,
+  "aiPolicy": "allowed",
+  "language": "python",
+  "statement": "Using the instrumented assistant, compute the annualized Sharpe ratio from a series of daily simple returns assuming 252 trading days per year and zero risk-free rate. Use sample mean divided by sample standard deviation (ddof=1) multiplied by sqrt(252); output 0.0000 if n < 2 or std is 0. Input: line 1 contains integer n; line 2 contains n space-separated floats. Output: print a single float formatted to 4 decimal places. Reserve the final five minutes for an unaided defense.",
+  "privateFixture": "quant-research-ai-assisted-task/v1",
+  "evaluator": "exact",
+  "rubric": [
+    "Auditing AI math and formulas",
+    "Catching lookahead bias",
+    "Unaided defense"
+  ],
+  "sandboxProfile": "modeling",
+  "defenseMinutes": 5
+}

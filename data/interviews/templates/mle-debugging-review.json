@@ -1,0 +1,17 @@
+{
+  "id": "mle-debugging-review",
+  "title": "ML Debugging & Pipeline Review",
+  "primitive": "debug",
+  "durationMinutes": 30,
+  "weight": 15,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "A preprocessing pipeline has a data-leakage bug where standardization statistics are fit on combined train and test data. Fix the standardization so population mean and population standard deviation (ddof=0) are computed strictly on training samples and then applied to test samples (output 0.0000 if std is 0). Input: line 1 contains integers n_train and n_test; next n_train lines each contain one float; next n_test lines each contain one float. Output: print each transformed test value formatted to 4 decimal places, one per line.",
+  "privateFixture": "mle-debugging-review/v1",
+  "evaluator": "exact",
+  "rubric": [
+    "Root cause diagnosis",
+    "Statistical rigor",
+    "Skew and leakage mitigation"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "id": "mle-unaided-coding",
+  "title": "Unaided ML Coding",
+  "primitive": "code",
+  "durationMinutes": 40,
+  "weight": 20,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Implement numerically stable row-wise softmax with temperature scaling from scratch without calling library softmax functions. Input: line 1 contains integers rows, cols and float temp (temp > 0); each of the next rows lines contains cols space-separated floats. Output: print rows lines, each with cols space-separated probabilities formatted to 4 decimal places.",
+  "privateFixture": "mle-unaided-coding/v1",
+  "evaluator": "exact",
+  "rubric": [
+    "Numerical stability",
+    "Vectorization and shapes",
+    "Edge case handling"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "id": "mle-ai-assisted-task",
+  "title": "AI-Assisted ML Task",
+  "primitive": "modeling",
+  "durationMinutes": 30,
+  "weight": 15,
+  "aiPolicy": "allowed",
+  "language": "python",
+  "statement": "Using the instrumented assistant, implement numerically safe binary cross-entropy loss. Clip predicted probabilities p into [1e-6, 1 - 1e-6] before taking logarithms, then compute the mean of -(y * ln(p) + (1 - y) * ln(1 - p)). Input: line 1 contains integer n; each of the next n lines contains integer y (0 or 1) and float p. Output: print the mean loss formatted to 4 decimal places. Reserve the final five minutes for an unaided defense.",
+  "privateFixture": "mle-ai-assisted-task/v1",
+  "evaluator": "exact",
+  "rubric": [
+    "Catching AI leakage and shape bugs",
+    "Metric validation",
+    "Unaided defense"
+  ],
+  "sandboxProfile": "modeling",
+  "defenseMinutes": 5
+}

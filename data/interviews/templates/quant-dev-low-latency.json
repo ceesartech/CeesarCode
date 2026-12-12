@@ -1,0 +1,17 @@
+{
+  "id": "quant-dev-low-latency",
+  "title": "Low-Latency Systems Coding",
+  "primitive": "code",
+  "durationMinutes": 45,
+  "weight": 25,
+  "aiPolicy": "blocked",
+  "language": "cpp",
+  "statement": "Implement an order book tracker in C++17 that processes ADD and CANCEL commands with minimal allocations and O(log P) or better price-level updates. Input: line 1 contains integer n; each of the next n lines is either 'ADD id side price qty' (side is B or S, price and qty are positive integers) or 'CANCEL id'. Output: print two lines: 'BEST_BID <price> <total_qty>' (or 'BEST_BID NONE 0' if no bids remain) and 'BEST_ASK <price> <total_qty>' (or 'BEST_ASK NONE 0' if no asks remain).",
+  "privateFixture": "quant-dev-low-latency/v1",
+  "evaluator": "exact",
+  "rubric": [
+    "Data layout and allocation discipline",
+    "Correctness and edge cases",
+    "Complexity and throughput"
+  ]
+}

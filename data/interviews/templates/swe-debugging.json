@@ -1,0 +1,17 @@
+{
+  "id": "swe-debugging",
+  "title": "Debugging & Root Cause",
+  "primitive": "debug",
+  "durationMinutes": 30,
+  "weight": 20,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "A sliding-window rate limiter has an off-by-one window boundary bug that allows extra requests at exact window edges. Fix the logic so each request at timestamp t is allowed only if strictly fewer than limit prior allowed requests occurred in the inclusive window [t - window + 1, t]. Input: line 1 contains integers limit and window; line 2 contains integer n; the next n lines each contain a non-decreasing integer timestamp t. Output: print ALLOW or DENY for each request on its own line.",
+  "privateFixture": "swe-debugging/v1",
+  "evaluator": "exact",
+  "rubric": [
+    "Root cause diagnosis",
+    "Minimal safe fix",
+    "Regression verification"
+  ]
+}

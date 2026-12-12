@@ -1,0 +1,21 @@
+{
+  "id": "swe-system-design",
+  "title": "System Design",
+  "primitive": "design",
+  "durationMinutes": 40,
+  "weight": 20,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Design a multi-tenant job scheduling and execution service that runs short-lived user tasks with strict per-tenant rate limits, isolated sandboxes, and durable status history. Specify the public API, storage schema, queue and worker architecture, backpressure strategy, and failure recovery paths. Document key trade-offs and bottlenecks clearly.",
+  "evaluator": "none",
+  "rubric": [
+    "Requirements and interfaces",
+    "Scalability trade-offs",
+    "Failure modes and recovery"
+  ],
+  "sections": [
+    "Requirements and scope",
+    "Interfaces and data model",
+    "Scaling and failure handling"
+  ]
+}
