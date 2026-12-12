@@ -406,13 +406,13 @@ func main() {
 
 	// Generated question pools. Registered before the session routes so the more specific
 	// pattern wins.
-	mux.HandleFunc("/api/v1/interviews/pools", handleInterviewPools)
-	mux.HandleFunc("/api/v1/interviews/pools/", handleInterviewPoolRoutes)
+	mux.HandleFunc("/api/v1/interviews/pools", writeAfterReturn(handleInterviewPools))
+	mux.HandleFunc("/api/v1/interviews/pools/", writeAfterReturn(handleInterviewPoolRoutes))
 
 	// Interview mode: timed, server-owned sessions over the same sandbox.
-	mux.HandleFunc("/api/v1/interviews/tracks", handleInterviewTracks)
-	mux.HandleFunc("/api/v1/interviews", handleInterviewsRoot)
-	mux.HandleFunc("/api/v1/interviews/", handleInterviewRoutes)
+	mux.HandleFunc("/api/v1/interviews/tracks", writeAfterReturn(handleInterviewTracks))
+	mux.HandleFunc("/api/v1/interviews", writeAfterReturn(handleInterviewsRoot))
+	mux.HandleFunc("/api/v1/interviews/", writeAfterReturn(handleInterviewRoutes))
 
 	// Static assets only from a validated frontend build. If none is found the API still
 	// serves, but nothing is exposed from the working directory.

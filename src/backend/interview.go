@@ -5,6 +5,7 @@ package main
 // docs/INTERVIEW-FORMAT.md for the design this implements.
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -438,6 +439,44 @@ func appendEvent(sessionID, kind string, payload map[string]interface{}) {
 	}
 }
 
+// writeAfterReturn buffers a handler's response and sends it once the handler returns.
+// Interview handlers hold the global session lock until they return, so without this a
+// client that reads slowly would hold that lock, and stall every session, while a large
+// session streams to it.
+func writeAfterReturn(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		buf := &bufferedResponse{header: w.Header(), status: http.StatusOK}
+		next(buf, r)
+		w.WriteHeader(buf.status)
+		if _, err := w.Write(buf.body.Bytes()); err != nil {
+			log.Printf("interview: response not delivered: %v", err)
+		}
+	}
+}
+
+// bufferedResponse collects a response in memory. Headers go straight to the real writer's
+// map, which is not sent until the status is written.
+type bufferedResponse struct {
+	header      http.Header
+	status      int
+	wroteHeader bool
+	body        bytes.Buffer
+}
+
+func (b *bufferedResponse) Header() http.Header { return b.header }
+
+func (b *bufferedResponse) WriteHeader(code int) {
+	if !b.wroteHeader {
+		b.status = code
+		b.wroteHeader = true
+	}
+}
+
+func (b *bufferedResponse) Write(p []byte) (int, error) {
+	b.WriteHeader(http.StatusOK)
+	return b.body.Write(p)
+}
+
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -735,6 +774,9 @@ func enforceDeadlines(s *InterviewSession) ([]string, error) {
 func applyDeadlines(s *InterviewSession) error {
 	frozen, err := enforceDeadlines(s)
 	if err != nil {
+		// Rounds frozen before the failure were saved by freezeRound itself, so record them:
+		// the audit log and grading must not miss a freeze that is on disk.
+		announceFreezes(s, frozen)
 		return err
 	}
 	return persistDeadlineFreezes(s, frozen)
@@ -753,6 +795,12 @@ func persistDeadlineFreezes(s *InterviewSession, frozen []string) error {
 	if err := saveSession(s); err != nil {
 		return fmt.Errorf("save deadline freeze for %s: %w", s.ID, err)
 	}
+	announceFreezes(s, frozen)
+	return nil
+}
+
+// announceFreezes records deadline freezes in the event log and starts judging them.
+func announceFreezes(s *InterviewSession, frozen []string) {
 	for _, rid := range frozen {
 		appendEvent(s.ID, "ArtifactFrozen", map[string]interface{}{"roundId": rid, "reason": "deadline"})
 		if round := findRound(s, rid); round != nil && round.JudgeStatus == judgePending {
@@ -760,7 +808,6 @@ func persistDeadlineFreezes(s *InterviewSession, frozen []string) error {
 			go runJudge(s.ID, rid, round.ArtifactHash)
 		}
 	}
-	return nil
 }
 
 // sessionView returns what this caller may see. An interviewer, or anyone in local practice
@@ -1293,9 +1340,9 @@ func hashDraft(d InterviewDraft) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// handleRoundFinish freezes the latest acknowledged draft and judges it. It is idempotent:
-// a repeat, or a finish racing the deadline, returns the same frozen artifact. Judging runs
-// outside the session lock, and its verdict is applied only to the artifact it graded.
+// handleRoundFinish freezes the latest acknowledged draft and starts judging it. It is
+// idempotent: a repeat, or a finish racing the deadline, returns the same frozen artifact.
+// Judging runs in the background, and its verdict is applied only to the artifact it graded.
 func handleRoundFinish(w http.ResponseWriter, r *http.Request, id, rid string) {
 	in, ok := decodeDraftPayload(w, r)
 	if !ok {
@@ -1359,21 +1406,15 @@ func handleRoundFinish(w http.ResponseWriter, r *http.Request, id, rid string) {
 	})
 	hash := round.ArtifactHash
 	needsJudge := round.JudgeStatus == judgePending
+	hydrateClock(s)
+	view := sessionView(r, s)
 	interviewMu.Unlock()
 
 	if needsJudge {
-		runJudge(id, rid, hash)
+		// Judged in the background. A long suite can outlast the HTTP write timeout, and the
+		// client already refreshes the session while judgeStatus is pending.
+		go runJudge(id, rid, hash)
 	}
-
-	interviewMu.Lock()
-	defer interviewMu.Unlock()
-	s, err = loadSession(id)
-	if err != nil {
-		writeJSONError(w, http.StatusNotFound, "session not found")
-		return
-	}
-	hydrateClock(s)
-	view := sessionView(r, s)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"session": view, "round": findRound(view, rid)})
 }
 
@@ -1422,13 +1463,23 @@ var (
 	judgeSlots     chan struct{}
 )
 
+// judgeConcurrency is how many rounds may be judged at once. A fixture-sized judge can hold a
+// sandbox slot for up to half an hour, so a quarter of the slots, at least one, stay free for
+// the candidate's interactive runs, which wait only briefly for capacity.
+func judgeConcurrency(slots int) int {
+	if slots <= 1 {
+		return 1
+	}
+	reserve := slots / 4
+	if reserve < 1 {
+		reserve = 1
+	}
+	return slots - reserve
+}
+
 func acquireJudgeSlot() func() {
 	judgeSlotsOnce.Do(func() {
-		n := config.MaxConcurrentExecutions
-		if n <= 0 {
-			n = 1
-		}
-		judgeSlots = make(chan struct{}, n)
+		judgeSlots = make(chan struct{}, judgeConcurrency(config.MaxConcurrentExecutions))
 	})
 	judgeSlots <- struct{}{}
 	return func() { <-judgeSlots }
@@ -1440,6 +1491,20 @@ var judgeRetryDelay = 15 * time.Second
 // judgeNotBefore holds, per round, the earliest time a deferred judge may retry, so a
 // polling client cannot bypass the backoff while the sandbox is saturated.
 var judgeNotBefore sync.Map
+
+// judgeMaxCapacityRetries bounds how long a saturated sandbox can keep a round pending: 40
+// retries 15 seconds apart is ten minutes. After that the round becomes a judge error for an
+// interviewer, and the client stops polling.
+var judgeMaxCapacityRetries = 40
+
+// judgeCapacityRetries counts the deferrals of each round.
+var judgeCapacityRetries sync.Map
+
+// forgetJudgeRetries drops a round's retry bookkeeping once it can no longer be retried.
+func forgetJudgeRetries(key string) {
+	judgeCapacityRetries.Delete(key)
+	judgeNotBefore.Delete(key)
+}
 
 // schedulePendingJudges restarts grading for any round left pending, for example after a
 // verdict could not be saved. runJudge ignores rounds already being judged.
@@ -1475,12 +1540,16 @@ func runJudge(sessionID, roundID, hash string) {
 	s, err := loadSession(sessionID)
 	if err != nil {
 		interviewMu.Unlock()
+		forgetJudgeRetries(key)
 		log.Printf("interview: judge cannot load %s: %v", sessionID, err)
 		return
 	}
 	round := findRound(s, roundID)
 	if round == nil || round.ArtifactHash != hash || round.JudgeStatus != judgePending {
 		interviewMu.Unlock()
+		// A deferred retry for a round that is gone or already graded must not leave its
+		// bookkeeping behind.
+		forgetJudgeRetries(key)
 		return
 	}
 	snapshot := *round
@@ -1490,15 +1559,24 @@ func runJudge(sessionID, roundID, hash string) {
 	verdict, judgeErr := judgeFrozenFn(&snapshot)
 	release()
 	if errors.Is(judgeErr, errExecCapacity) {
-		// A busy sandbox says nothing about the candidate's code. Stay pending and retry.
-		log.Printf("interview: judge for %s/%s deferred, sandbox busy", sessionID, roundID)
-		judgeNotBefore.Store(key, time.Now().Add(judgeRetryDelay))
-		time.AfterFunc(judgeRetryDelay, func() {
-			judgeNotBefore.Delete(key)
-			runJudge(sessionID, roundID, hash)
-		})
-		return
+		attempts := 1
+		if prev, ok := judgeCapacityRetries.Load(key); ok {
+			attempts = prev.(int) + 1
+		}
+		if attempts <= judgeMaxCapacityRetries {
+			// A busy sandbox says nothing about the candidate's code. Stay pending and retry.
+			judgeCapacityRetries.Store(key, attempts)
+			log.Printf("interview: judge for %s/%s deferred (%d/%d), sandbox busy", sessionID, roundID, attempts, judgeMaxCapacityRetries)
+			judgeNotBefore.Store(key, time.Now().Add(judgeRetryDelay))
+			time.AfterFunc(judgeRetryDelay, func() {
+				judgeNotBefore.Delete(key)
+				runJudge(sessionID, roundID, hash)
+			})
+			return
+		}
+		judgeErr = fmt.Errorf("sandbox stayed busy through %d retries: %w", judgeMaxCapacityRetries, judgeErr)
 	}
+	judgeCapacityRetries.Delete(key)
 
 	interviewMu.Lock()
 	defer interviewMu.Unlock()
@@ -1664,12 +1742,65 @@ func judgeFrozen(round *InterviewRound) (*InterviewVerdict, error) {
 		Image:          prof.Image,
 		Evaluator:      evaluator,
 		DatasetDir:     datasetDir,
+		// Sized to the fixture, so a correct solution is never cut short by a long suite.
+		DeadlineSeconds: judgeDeadlineSeconds(bundle, prof.TimeoutSeconds, evaluator),
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	return parseJudgeOutput(out)
+}
+
+// judgeCaseOverheadSeconds covers starting and removing one test case's container.
+const judgeCaseOverheadSeconds = 5
+
+// judgeDeadlineSeconds sizes the whole-job budget to the fixture: every case may use its full
+// per-case limit plus container overhead, and checker evaluators run a second container per
+// case. The result is at least JUDGE_DEADLINE_SECONDS (300) and at most
+// JUDGE_DEADLINE_MAX_SECONDS (1800). A suite cut short anyway is reported by the executor as
+// an infrastructure error, never scored.
+func judgeDeadlineSeconds(bundle string, timeoutSeconds int, evaluator string) int {
+	if timeoutSeconds <= 0 {
+		timeoutSeconds = 10
+	}
+	perCase := timeoutSeconds + judgeCaseOverheadSeconds
+	if evaluator == "metric" || evaluator == "benchmark" {
+		perCase *= 2
+	}
+	need := countJudgeCases(bundle)*perCase + 30
+	if floor := getEnvIntOrDefault("JUDGE_DEADLINE_SECONDS", 300); need < floor {
+		need = floor
+	}
+	if ceiling := getEnvIntOrDefault("JUDGE_DEADLINE_MAX_SECONDS", 1800); ceiling > 0 && need > ceiling {
+		need = ceiling
+	}
+	return need
+}
+
+// countJudgeCases counts test cases the way the executor finds them: the .in files in the
+// bundle's public directory, or the .out files when there are none (SQL).
+func countJudgeCases(bundle string) int {
+	for _, dir := range []string{filepath.Join(bundle, "public"), filepath.Join(bundle, "sql", "public")} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		inputs, outputs := 0, 0
+		for _, e := range entries {
+			switch filepath.Ext(e.Name()) {
+			case ".in":
+				inputs++
+			case ".out":
+				outputs++
+			}
+		}
+		if inputs > 0 {
+			return inputs
+		}
+		return outputs
+	}
+	return 0
 }
 
 // parseJudgeOutput turns the executor's judge JSON into a verdict. Any infrastructure

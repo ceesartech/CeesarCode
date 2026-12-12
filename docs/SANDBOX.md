@@ -178,16 +178,25 @@ hyphens, so a hostile id cannot inject flags through `--name`.
 ## Whole-job deadline
 
 Judging starts one container per test case, so a per-case timeout alone cannot bound a
-job. The backend sends `deadline_seconds` with every job (300 by default for judging,
-the run timeout plus 15 for a run), and the executor enforces it:
+job. The backend sends `deadline_seconds` with every job, and the executor enforces it.
+For judging, the backend sizes it to the fixture (every case's full limit plus container
+overhead, between `JUDGE_DEADLINE_SECONDS` and `JUDGE_DEADLINE_MAX_SECONDS`, 300 and 1800
+by default), so a correct solution is not cut short by a long suite. A run gets its
+timeout plus 15 seconds.
 
 1. the clock starts when the job starts, and 5 seconds (`DEADLINE_CLEANUP_MARGIN`) are
    held back so container removal finishes inside the budget;
 2. each case's container timeout is the smaller of its own limit and what remains of the
    budget after the margin (`case_timeout`);
 3. when too little remains to start a case, no further containers start: every remaining
-   case is reported as `TLE` with the message `Job deadline exceeded; test case not run`,
-   and the verdict is `Time Limit Exceeded`. Cases that did run are cleaned up as usual.
+   case is reported as `IE` with the message `Job deadline exceeded; test case not run`,
+   and the verdict is `Error`. Cases that did run are cleaned up as usual;
+4. a case killed at its own per-case limit is a real time limit (`TLE`, `Rejected`), but a
+   case killed early because the budget clamped its limit is `IE` (`timed_out_outcome`).
+
+Cases cut short by the budget say nothing about the candidate's code, so they are
+infrastructure errors: the backend flags the round for an interviewer instead of scoring
+them.
 
 The overall verdict only ever gets worse, in the order `Accepted`, `Rejected`,
 `Time Limit Exceeded`, `Error` (`worse_verdict`). An infrastructure `Error`, such as a

@@ -870,6 +870,17 @@ fn stage_problem_data(problem_bundle: &str, submission_dir: &Path) -> Result<()>
     Ok(())
 }
 
+/// Status and verdict for a case killed by its timeout. When the whole-job budget clamped
+/// the case below its own limit, the kill reflects the queue, not the candidate's code, so
+/// it is an infrastructure error rather than a time limit.
+fn timed_out_outcome(clamped_by_job_budget: bool) -> (&'static str, &'static str) {
+    if clamped_by_job_budget {
+        ("IE", "Error")
+    } else {
+        ("TLE", "Rejected")
+    }
+}
+
 fn verdict_rank(verdict: &str) -> u8 {
     match verdict {
         "Error" => 3,
@@ -983,15 +994,17 @@ fn judge_mode(
         ) {
             Some(t) => t,
             None => {
+                // A case that never ran says nothing about the candidate's code, so it is an
+                // infrastructure error, not a time limit the candidate could be scored on.
                 for (rem_name, _, _) in &cases[index..] {
                     results.push(TestResult {
                         name: rem_name.clone(),
-                        status: "TLE".into(),
+                        status: "IE".into(),
                         time_ms: 0,
                         message: "Job deadline exceeded; test case not run".into(),
                     });
                 }
-                verdict = worse_verdict(verdict, "Time Limit Exceeded");
+                verdict = worse_verdict(verdict, "Error");
                 break;
             }
         };
@@ -1020,13 +1033,14 @@ fn judge_mode(
         let out = run_container(argv, &stdin_data, case_budget, &container)?;
 
         if out.timed_out {
+            let (status, case_verdict) = timed_out_outcome(case_budget < timeout);
             results.push(TestResult {
                 name: name.clone(),
-                status: "TLE".into(),
+                status: status.into(),
                 time_ms: out.elapsed_ms,
                 message: format!("Killed after {}s", case_budget.as_secs()),
             });
-            verdict = worse_verdict(verdict, "Rejected");
+            verdict = worse_verdict(verdict, case_verdict);
             continue;
         }
         if out.exit_code != 0 {
@@ -1055,12 +1069,12 @@ fn judge_mode(
                         for (rem_name, _, _) in &cases[index..] {
                             results.push(TestResult {
                                 name: rem_name.clone(),
-                                status: "TLE".into(),
+                                status: "IE".into(),
                                 time_ms: 0,
                                 message: "Job deadline exceeded; test case not run".into(),
                             });
                         }
-                        verdict = worse_verdict(verdict, "Time Limit Exceeded");
+                        verdict = worse_verdict(verdict, "Error");
                         break;
                     }
                 };
@@ -1460,6 +1474,14 @@ mod tests {
         }"#;
         let job2: Job = serde_json::from_str(json_with_deadline).unwrap();
         assert_eq!(job2.deadline_seconds, 300);
+    }
+
+    #[test]
+    fn timed_out_outcome_blames_the_candidate_only_for_its_own_limit() {
+        // Killed at its own per-case limit: a real time limit on the candidate's code.
+        assert_eq!(timed_out_outcome(false), ("TLE", "Rejected"));
+        // Killed early because the job budget clamped it: infrastructure, never scored.
+        assert_eq!(timed_out_outcome(true), ("IE", "Error"));
     }
 
     #[test]

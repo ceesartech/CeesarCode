@@ -479,12 +479,23 @@ when the round has no such bundle.
 
 **Request**: the same draft payload as `draft`, or `{}` to freeze what is already saved.
 
-**Response**: `{"session": <session>, "round": <round>}` with the round frozen:
+**Response**: `{"session": <session>, "round": <round>}` with the round frozen and, for an
+executable round, judging still pending:
 ```json
 {
   "status": "frozen",
   "frozenAt": "2025-03-11T09:34:58Z",
   "artifactHash": "9f2c1b7a4d05c8e61a7f4b3d2c9e0a85b6d1f7c3e2a9b4d8c5e6f7a1b2c3d4e5",
+  "judgeStatus": "pending",
+  "remainingSeconds": 0
+}
+```
+
+Once judging completes, a session read shows the verdict on the same round (an interviewer
+sees `tests`; a caller without the token sees only the counts):
+```json
+{
+  "status": "frozen",
   "verdict": {
     "verdict": "Rejected",
     "passed": 2,
@@ -501,12 +512,20 @@ when the round has no such bundle.
 }
 ```
 
-Judging runs after the freeze and outside the session lock. `judgeStatus` is `pending`
-while it runs, then `complete` or `error`. `finish` waits for judging it started itself,
-so its response usually carries the verdict. A round frozen by its deadline is judged in
-the background, and the client refreshes the session until `judgeStatus` leaves
-`pending`. A verdict is applied only if the round still holds the artifact that was
+Judging runs in the background after the freeze, outside the session lock, so `finish`
+returns at once with `judgeStatus: "pending"`; a long suite could otherwise outlast the
+HTTP write timeout. `judgeStatus` then becomes `complete` or `error`, and the client
+refreshes the session until it leaves `pending`. A round frozen by its deadline is judged
+the same way. A verdict is applied only if the round still holds the artifact that was
 graded, and judging interrupted by a restart resumes at startup.
+
+The judge's whole-job budget is sized to the fixture: every case may use its full
+per-case limit plus 5 seconds of container overhead (twice that for `metric` and
+`benchmark` evaluators, which run a checker container per case), plus 30 seconds. It is
+at least `JUDGE_DEADLINE_SECONDS` and at most `JUDGE_DEADLINE_MAX_SECONDS`. If a suite is
+cut short anyway, the cases that did not run, and any case killed early because the
+budget clamped its limit, are infrastructure errors: the round gets the `judge-error`
+flag for an interviewer and is never scored on them.
 
 #### `POST /api/v1/interviews/{id}/ratings`
 
@@ -745,7 +764,7 @@ none is complete. It contains no reviewer notes and no fixture names.
    reload would not show. The next request retries the freeze from the stored session.
 4. `finish` is idempotent. The first call applies the request draft, freezes the round,
    sets `artifactHash`, archives the round under `sessions/{id}/rounds/{rid}/artifact/`,
-   and judges it. The archive holds the files, `notes.md`, `artifact.json`, and
+   and starts judging it in the background. The archive holds the files, `notes.md`, `artifact.json`, and
    `artifact.sha256`. `artifact.json` is the canonical, versioned encoding that was
    hashed, so `sha256(artifact.json)` reproduces `artifactHash`. A second call returns
    `200` with the same `artifactHash` and `frozenAt` and does not judge again.
@@ -767,11 +786,17 @@ none is complete. It contains no reviewer notes and no fixture names.
 8. One global mutex guards every session read and write, so a `finish` racing the
    deadline cannot produce two artifacts. The sandbox, the judge, and provider calls run
    outside it, and each re-checks the round's state and artifact hash before saving a
-   result. At most `MAX_CONCURRENT_EXECUTIONS` rounds are judged at once; the rest queue.
+   result. Judging uses at most `MAX_CONCURRENT_EXECUTIONS` minus a quarter of it (at
+   least one slot) at once, so interactive runs, which wait only 30 seconds for capacity,
+   are not starved by long suites; the rest queue. A verdict that lands after a forced
+   publish updates the live session but never the sealed report.
    When every sandbox slot stays busy, judging stays `pending` and retries in 15 seconds,
-   because a busy host says nothing about the candidate's code. A session read restarts
-   judging for any round still `pending`, for example after a verdict could not be saved,
-   but never during that 15-second backoff, so a polling client cannot defeat it.
+   because a busy host says nothing about the candidate's code. After 40 such retries, ten
+   minutes, the round becomes a judge error for an interviewer and the client stops
+   polling. A session read restarts judging for any round still `pending`, for example
+   after a verdict could not be saved, but never during the 15-second backoff, so a
+   polling client cannot defeat it. Interview responses are built in memory and sent only
+   after the handler releases the lock, so a client that reads slowly cannot hold it.
 9. `llm-review` and `notes-summary` count requests per round. A response that finishes
    after a newer request was made returns `409` and is discarded, as does one that
    finishes after the session was published. A failed regeneration keeps the last
@@ -849,6 +874,8 @@ including a frozen round and a published session, and `report` is readable at an
 | `CQ_SANDBOX_SCOPE` | Executor (`src/executor/src/main.rs`) | `job` | Only the exact value `job` scopes the mount to the current submission at `/runtime` through a volume subpath, and only the exact value `volume` widens it to the whole runtime volume. Any other value, including `VOLUME` or a typo, logs a warning and behaves as `job`. The backend refuses to start with `volume` while `CQ_INTERVIEWER_TOKEN` is set. |
 | `CQ_TLS_CERT`, `CQ_TLS_KEY` | Backend (`src/backend/security.go`) | unset | Set both to serve HTTPS directly. Startup refuses one without the other, or a file it cannot read. |
 | `CQ_BEHIND_TLS_PROXY` | Backend (`src/backend/security.go`) | unset | `1` declares that a trusted proxy terminates TLS and is the only client that can reach this port. Required, unless the TLS files are set, for a network-reachable server with a token. |
+| `JUDGE_DEADLINE_SECONDS` | Backend (`src/backend/interview.go`, `main.go`) | `300` | Lower bound of the judge's whole-job budget, which is otherwise sized to the fixture. |
+| `JUDGE_DEADLINE_MAX_SECONDS` | Backend (`src/backend/interview.go`) | `1800` | Upper bound of the fixture-sized judge budget. |
 | `LLM_MAX_CALLS_PER_MINUTE` | Backend (`src/backend/llm.go`) | `30` | Rolling per-minute cap on provider calls. Candidate assistant calls may use at most 75 percent of it, rounded down but at least one; the rest is held for interviewer reviews, summaries, and pool generation. A throttled assistant call returns `429` and records nothing. |
 | `CQ_INTERVIEWER_TOKEN` | Backend (`src/backend/security.go`) | unset | When set, interviewer actions and problem-bank changes require the `X-Interviewer-Token` header, and callers without it see a projected session. Unset means local practice mode. See [Access and Hardening](#access-and-hardening). |
 
