@@ -1,0 +1,21 @@
+{
+  "id": "quant-dev-trading-design",
+  "title": "Trading & Market-Data Design",
+  "primitive": "design",
+  "durationMinutes": 45,
+  "weight": 20,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Design a deterministic market-data normalization and order-routing gateway with tick-to-trade latency under 50 microseconds, full packet-capture replay, and hard pre-trade risk controls (max order size, price collar, kill-switch). Specify threading and IPC boundaries, sequence-gap recovery, and reconciliation after a process restart.",
+  "evaluator": "none",
+  "rubric": [
+    "Latency budget and determinism",
+    "Failure and reconciliation",
+    "Operational risk controls"
+  ],
+  "sections": [
+    "Tick to trade path and latency budget",
+    "Determinism and replay",
+    "Risk controls and kill switch"
+  ]
+}

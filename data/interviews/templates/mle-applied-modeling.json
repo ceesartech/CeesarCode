@@ -1,0 +1,18 @@
+{
+  "id": "mle-applied-modeling",
+  "title": "Applied Modeling Case Study",
+  "primitive": "modeling",
+  "durationMinutes": 50,
+  "weight": 20,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Build a clean threshold classifier from labeled 1D training observations without leaking test features. Compute class-1 mean mu1 and class-0 mean mu0 on the training rows, and set threshold mid = (mu1 + mu0) / 2.0. Input: line 1 contains integers n_train and n_test; next n_train lines contain float feature and integer label (0 or 1); next n_test lines contain float feature. Output: for each test observation, print 1 if (mu1 >= mu0 and x >= mid) or (mu1 < mu0 and x <= mid), else 0, one per line.",
+  "privateFixture": "mle-applied-modeling/v1",
+  "evaluator": "exact",
+  "rubric": [
+    "Baseline discipline",
+    "Leakage and split hygiene",
+    "Error analysis"
+  ],
+  "sandboxProfile": "modeling"
+}

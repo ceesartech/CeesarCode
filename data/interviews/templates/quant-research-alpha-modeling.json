@@ -1,0 +1,18 @@
+{
+  "id": "quant-research-alpha-modeling",
+  "title": "Alpha & Statistical Modeling",
+  "primitive": "modeling",
+  "durationMinutes": 50,
+  "weight": 25,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Compute a strictly causal rolling z-score signal without lookahead bias. For each index i from 0 to n-1, use only the window [max(0, i - window + 1), i] to compute population mean and population standard deviation (ddof=0). If the window has fewer than 2 elements or std is 0, output 0.0000. Input: line 1 contains integers n and window (window >= 2); line 2 contains n space-separated floats. Output: print the n z-scores formatted to 4 decimal places, space-separated on one line.",
+  "privateFixture": "quant-research-alpha-modeling/v1",
+  "evaluator": "exact",
+  "rubric": [
+    "Hypothesis quality",
+    "Lookahead hygiene",
+    "Turnover and overfitting control"
+  ],
+  "sandboxProfile": "modeling"
+}

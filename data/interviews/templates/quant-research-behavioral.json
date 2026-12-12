@@ -1,0 +1,16 @@
+{
+  "id": "quant-research-behavioral",
+  "title": "Behavioral & Research Discipline",
+  "primitive": "behavioral",
+  "durationMinutes": 20,
+  "weight": 10,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Describe a research hypothesis or signal you invested significant time in that ultimately failed out-of-sample. Explain how you tested it, what evidence convinced you to kill or revise it, and how you communicated the negative result to stakeholders.",
+  "evaluator": "none",
+  "rubric": [
+    "Killing weak hypotheses",
+    "Risk awareness",
+    "Honesty on failed bets"
+  ]
+}

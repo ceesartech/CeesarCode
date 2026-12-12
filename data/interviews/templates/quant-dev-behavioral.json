@@ -1,0 +1,16 @@
+{
+  "id": "quant-dev-behavioral",
+  "title": "Behavioral & Production Ownership",
+  "primitive": "behavioral",
+  "durationMinutes": 20,
+  "weight": 10,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Describe a production trading or low-latency systems incident you helped resolve or prevent. Explain how you isolated the failure, what safeguards or invariants you added afterward, and how you balanced speed of recovery with operational safety.",
+  "evaluator": "none",
+  "rubric": [
+    "Incident rigor",
+    "Defensive engineering",
+    "Clear communication"
+  ]
+}

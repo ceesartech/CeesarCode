@@ -1,0 +1,18 @@
+{
+  "id": "quant-dev-ai-assisted-change",
+  "title": "AI-Assisted Systems Change",
+  "primitive": "code",
+  "durationMinutes": 35,
+  "weight": 20,
+  "aiPolicy": "allowed",
+  "language": "python",
+  "statement": "Using the instrumented assistant, implement conservative tick-aligned price rounding for order submission. For buy orders (side B), round down to the nearest multiple of tick using floor(price / tick + 1e-9) * tick; for sell orders (side S), round up using ceil(price / tick - 1e-9) * tick. Input: line 1 contains integer n; each of the next n lines contains float price, float tick, and side (B or S). Output: print each rounded price formatted to 4 decimal places, one per line. Reserve the final five minutes for an unaided defense.",
+  "privateFixture": "quant-dev-ai-assisted-change/v1",
+  "evaluator": "exact",
+  "rubric": [
+    "Catching UB and precision bugs",
+    "Independent testing",
+    "Unaided defense"
+  ],
+  "defenseMinutes": 5
+}

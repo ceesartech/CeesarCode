@@ -1,0 +1,31 @@
+diff --git a/research/momentum.ipynb b/research/momentum.py
+index 8c1d4f0..b93e2aa 100644
+--- a/research/momentum.ipynb
++++ b/research/momentum.py
+@@ -0,0 +1,30 @@
++import numpy as np
++import pandas as pd
++
++
++def run(prices: pd.DataFrame, returns: pd.DataFrame) -> pd.Series:
++    # Universe: only names that are still listed today
++    tickers = prices.columns[prices.iloc[-1].notna()]
++    prices = prices[tickers]
++    returns = returns[tickers]
++
++    # Signal: 20 day momentum, shifted to line up with the next return
++    momentum = prices.pct_change(20).shift(-1)
++
++    # Z-score using the full sample
++    signal = (momentum - momentum.mean()) / momentum.std()
++
++    # Long the top decile each day
++    weights = signal.rank(axis=1, pct=True) > 0.9
++    weights = weights.div(weights.sum(axis=1), axis=0)
++
++    portfolio = (weights * returns).sum(axis=1)
++
++    # Annualised Sharpe, gross of costs
++    sharpe = portfolio.mean() / portfolio.std() * 12
++    print("Sharpe", sharpe)
++    return portfolio

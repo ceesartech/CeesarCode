@@ -1,0 +1,16 @@
+{
+  "id": "swe-behavioral",
+  "title": "Behavioral & Ownership",
+  "primitive": "behavioral",
+  "durationMinutes": 20,
+  "weight": 10,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Describe a production incident or high-stakes technical disagreement you owned end to end. Explain the context, the options you considered, the specific actions you took, and how you measured the outcome. Highlight what you would do differently with hindsight.",
+  "evaluator": "none",
+  "rubric": [
+    "Ownership and impact",
+    "Collaboration under conflict",
+    "Reflection on past failures"
+  ]
+}

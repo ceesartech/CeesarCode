@@ -1,0 +1,22 @@
+# Keep the build context small and free of generated artifacts.
+.git
+.github
+.vscode
+.idea
+*.log
+.DS_Store
+
+# Build outputs, rebuilt inside the image
+src/executor/target
+src/frontend/node_modules
+src/frontend/dist
+src/backend/ceesarcode
+bin
+dist
+
+# Problem data is mounted at runtime, not baked into the image
+data
+
+# Test and tool caches
+**/.pytest_cache
+**/.ruff_cache

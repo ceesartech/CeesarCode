@@ -1,0 +1,17 @@
+{
+  "id": "quant-dev-numerical-foundations",
+  "title": "Quant & Numerical Foundations",
+  "primitive": "code",
+  "durationMinutes": 25,
+  "weight": 10,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Compute log-sum-exp, ln(sum(exp(x_i))), in a numerically stable way that avoids overflow for large positive inputs and underflow for large negative inputs by factoring out m = max(x). Input: line 1 contains integer n; line 2 contains n space-separated floats. Output: print the result formatted to 6 decimal places.",
+  "privateFixture": "quant-dev-numerical-foundations/v1",
+  "evaluator": "numeric",
+  "rubric": [
+    "Numerical stability",
+    "Precision awareness",
+    "Mathematical clarity"
+  ]
+}

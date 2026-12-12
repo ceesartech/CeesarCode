@@ -1,0 +1,18 @@
+{
+  "id": "swe-ai-assisted-change",
+  "title": "AI-Assisted Feature Change",
+  "primitive": "code",
+  "durationMinutes": 35,
+  "weight": 20,
+  "aiPolicy": "allowed",
+  "language": "python",
+  "statement": "Using the instrumented assistant, implement a dependency task scheduler that returns the lexicographically smallest valid topological ordering of tasks 0 through n-1, or reports CYCLE if no valid ordering exists. Input: line 1 contains integers n and m; each of the next m lines contains integers u and v meaning u must run before v. Output: print the space-separated ordering on a single line, or CYCLE. Reserve the final five minutes for an unaided defense of your invariants and edge cases.",
+  "privateFixture": "swe-ai-assisted-change/v1",
+  "evaluator": "exact",
+  "rubric": [
+    "Delegation and verification",
+    "Edge case skepticism",
+    "Unaided defense"
+  ],
+  "defenseMinutes": 5
+}

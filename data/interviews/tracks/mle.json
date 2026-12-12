@@ -1,0 +1,13 @@
+{
+  "id": "mle",
+  "title": "Machine Learning Engineering",
+  "description": "Evaluates from-scratch ML coding, leakage-free applied modeling, pipeline debugging, ML system design, and AI-assisted implementation.",
+  "rounds": [
+    "mle-unaided-coding",
+    "mle-applied-modeling",
+    "mle-debugging-review",
+    "mle-system-design",
+    "mle-ai-assisted-task",
+    "mle-behavioral"
+  ]
+}

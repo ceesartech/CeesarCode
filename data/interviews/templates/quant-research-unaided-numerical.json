@@ -1,0 +1,17 @@
+{
+  "id": "quant-research-unaided-numerical",
+  "title": "Unaided Numerical Coding",
+  "primitive": "code",
+  "durationMinutes": 35,
+  "weight": 20,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Compute an exponentially weighted moving mean (EWMA) series given smoothing factor alpha in (0, 1]. Initialize s_0 = x_0, and for t >= 1 compute s_t = alpha * x_t + (1 - alpha) * s_{t-1}. Input: line 1 contains integer n and float alpha; line 2 contains n space-separated floats. Output: print the n smoothed values formatted to 4 decimal places, separated by single spaces on one line.",
+  "privateFixture": "quant-research-unaided-numerical/v1",
+  "evaluator": "numeric",
+  "rubric": [
+    "Algorithmic efficiency",
+    "Numerical precision",
+    "Edge case handling"
+  ]
+}

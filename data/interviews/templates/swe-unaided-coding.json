@@ -1,0 +1,17 @@
+{
+  "id": "swe-unaided-coding",
+  "title": "Unaided Coding",
+  "primitive": "code",
+  "durationMinutes": 35,
+  "weight": 20,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Given a list of closed integer intervals, merge all overlapping or touching intervals and sort the result by start ascending. Input: line 1 contains integer n; each of the next n lines contains two space-separated integers start and end (start <= end). Output: line 1 prints the count of merged intervals k, followed by k lines each containing start and end separated by a single space. Include a brief note explaining time and space complexity.",
+  "privateFixture": "swe-unaided-coding/v1",
+  "evaluator": "exact",
+  "rubric": [
+    "Problem decomposition",
+    "Edge case handling",
+    "Time and space complexity"
+  ]
+}

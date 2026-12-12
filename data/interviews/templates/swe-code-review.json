@@ -1,0 +1,18 @@
+{
+  "id": "swe-code-review",
+  "title": "Code Review",
+  "primitive": "review",
+  "durationMinutes": 20,
+  "weight": 10,
+  "aiPolicy": "blocked",
+  "language": "python",
+  "statement": "Review a pull request that adds an authenticated webhook endpoint, parses JSON payloads, updates order status in SQLite, and retries failed downstream notifications. Identify the highest-risk defects first, covering SQL injection or auth bypasses, idempotency on duplicate webhook deliveries, error handling, and missing tests. Provide concise, actionable comments with concrete verification requests.",
+  "evaluator": "none",
+  "rubric": [
+    "Risk prioritization",
+    "Correctness and security",
+    "Constructive communication"
+  ],
+  "privateFixture": "swe-code-review/v1",
+  "reviewDiff": "review.diff"
+}
