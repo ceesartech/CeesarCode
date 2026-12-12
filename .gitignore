@@ -78,7 +78,10 @@ test*.csv
 test*.json
 test_*.csv
 test_*.json
-*_test.*
+# Data scratch files only. A bare *_test.* rule once matched every Go *_test.go file,
+# so no backend test was ever committed.
+*_test.json
+*_test.csv
 
 # =============================================================================
 # IDE & Editor Files
