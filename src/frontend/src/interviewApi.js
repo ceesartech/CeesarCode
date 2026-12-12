@@ -115,6 +115,14 @@ export function createPool(payload) {
   return postJson(`${BASE_URL}/pools`, payload)
 }
 
+export function fetchLLMConfig() {
+  return request('/api/v1/llm/config', { method: 'GET' })
+}
+
+export function setSessionLLM(id, provider, model) {
+  return postJson(`${BASE_URL}/${encodeURIComponent(id)}/llm`, { provider, model })
+}
+
 export function getReport(id) {
   return request(`${BASE_URL}/${encodeURIComponent(id)}/report`, { method: 'GET' })
 }

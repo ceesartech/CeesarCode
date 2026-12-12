@@ -16,7 +16,11 @@ import {
   sendAssistantMessage,
   recordAssistantDecision,
   generateLLMReview,
-  summarizeNotes
+  summarizeNotes,
+  fetchPools,
+  createPool,
+  fetchLLMConfig,
+  setSessionLLM
 } from '../interviewApi'
 
 function getTheme(isDarkMode) {
@@ -176,6 +180,15 @@ export default function InterviewSession({ isDarkMode }) {
   const [tracksLoading, setTracksLoading] = useState(true)
   const [selectedTrackId, setSelectedTrackId] = useState('')
   const [candidateLabel, setCandidateLabel] = useState('')
+  // Question pools: generated once from the same fields as the practice generator.
+  const [pools, setPools] = useState([])
+  const [selectedPoolId, setSelectedPoolId] = useState('')
+  const [poolForm, setPoolForm] = useState({ company: '', role: '', level: '', count: 5 })
+  const [poolBusy, setPoolBusy] = useState(false)
+  // Provider and model selector, so the per-session override is reachable without curl.
+  const [llmConfig, setLlmConfig] = useState(null)
+  const [llmSelection, setLlmSelection] = useState({ provider: '', model: '' })
+  const [llmBusy, setLlmBusy] = useState(false)
 
   const [session, setSession] = useState(null)
   const [selectedRoundId, setSelectedRoundId] = useState('')
@@ -241,6 +254,7 @@ export default function InterviewSession({ isDarkMode }) {
   useEffect(() => {
     loadTrackList()
     loadPools()
+    loadLLMConfig()
   }, [])
 
   const applySession = (nextSession, resetEditors) => {
@@ -308,6 +322,46 @@ export default function InterviewSession({ isDarkMode }) {
     }, 1000)
     return () => clearInterval(intervalId)
   }, [session])
+
+  const loadLLMConfig = async () => {
+    try {
+      const data = await fetchLLMConfig()
+      if (!mountedRef.current) return
+      setLlmConfig(data)
+      const fallback = data && data.default ? data.default : { provider: '', model: '' }
+      setLlmSelection((prev) => ({
+        provider: prev.provider || fallback.provider,
+        model: prev.model || fallback.model
+      }))
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to load the model list.')
+    }
+  }
+
+  // Applies a provider and model to the active session. Both must be allowlisted server side.
+  const handleSetLLM = async (provider, model) => {
+    setLlmSelection({ provider, model })
+    if (!session || llmBusy) return
+    setLlmBusy(true)
+    setErrorMessage('')
+    setStatusMessage('')
+    try {
+      const data = await setSessionLLM(session.id, provider, model)
+      if (!mountedRef.current) return
+      if (data && data.session) {
+        applySession(data.session, false)
+      }
+      setStatusMessage(`Model set to ${provider} / ${model}.`)
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to set the model.')
+    } finally {
+      if (mountedRef.current) {
+        setLlmBusy(false)
+      }
+    }
+  }
 
   const handleStartSession = async () => {
     if (!selectedTrackId || busyAction) return
@@ -2093,7 +2147,39 @@ export default function InterviewSession({ isDarkMode }) {
             Session ID: {session.id} | Status: {session.status}
           </div>
         </div>
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+          {llmConfig && Array.isArray(llmConfig.providers) && (
+            <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+              <span style={{ fontSize: '11px', color: theme.textSecondary }}>Model</span>
+              <select
+                value={llmSelection.provider}
+                onChange={(e) => {
+                  const provider = llmConfig.providers.find((p) => p.id === e.target.value)
+                  const model = provider && provider.models.length > 0 ? provider.models[0].id : ''
+                  handleSetLLM(e.target.value, model)
+                }}
+                disabled={llmBusy}
+                style={{ ...inputStyle, padding: '6px 8px', fontSize: '12px', maxWidth: '190px' }}
+              >
+                {llmConfig.providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}{p.configured ? '' : ' (no key)'}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={llmSelection.model}
+                onChange={(e) => handleSetLLM(llmSelection.provider, e.target.value)}
+                disabled={llmBusy}
+                style={{ ...inputStyle, padding: '6px 8px', fontSize: '12px', maxWidth: '210px' }}
+              >
+                {((llmConfig.providers.find((p) => p.id === llmSelection.provider) || {}).models || []).map((m) => (
+                  <option key={m.id} value={m.id}>{m.label}</option>
+                ))}
+              </select>
+              {llmBusy && <span style={{ fontSize: '11px', color: theme.textSecondary }}>saving...</span>}
+            </div>
+          )}
           {showReport ? (
             <button
               type="button"
