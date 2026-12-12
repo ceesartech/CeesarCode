@@ -100,6 +100,17 @@ type InterviewRating struct {
 	RatedAt    string         `json:"ratedAt"`
 }
 
+// InterviewNotesSummary is an LLM summary of the candidate's notes, written for a reviewer
+// who was not in the room. It is prose, not a score, so there is nothing to parse.
+type InterviewNotesSummary struct {
+	Summary     string `json:"summary"`
+	Provider    string `json:"provider,omitempty"`
+	Model       string `json:"model,omitempty"`
+	GeneratedAt string `json:"generatedAt"`
+	Status      string `json:"status"`
+	Error       string `json:"error,omitempty"`
+}
+
 // InterviewLLMReview is the LLM interviewer's own review section. It is a first-class
 // review, not a draft of the human one, so there is no accept or reject step. Status is
 // complete or error; an error keeps a provider outage visible without failing the round.
@@ -136,19 +147,20 @@ type InterviewRound struct {
 	// a session already in progress.
 	ReviewLines []string `json:"reviewLines,omitempty"`
 	// DefenseMinutes is the trailing unaided window in which AI assistance is closed.
-	DefenseMinutes   int                 `json:"defenseMinutes,omitempty"`
-	Status           string              `json:"status"`
-	StartedAt        string              `json:"startedAt,omitempty"`
-	Deadline         string              `json:"deadline,omitempty"`
-	FrozenAt         string              `json:"frozenAt,omitempty"`
-	RemainingSeconds int64               `json:"remainingSeconds"`
-	Draft            InterviewDraft      `json:"draft"`
-	ArtifactHash     string              `json:"artifactHash,omitempty"`
-	Verdict          *InterviewVerdict   `json:"verdict,omitempty"`
-	Rating           *InterviewRating    `json:"rating,omitempty"`
-	LLMReview        *InterviewLLMReview `json:"llmReview,omitempty"`
-	Outcome          float64             `json:"outcome"`
-	IntegrityFlags   []string            `json:"integrityFlags,omitempty"`
+	DefenseMinutes   int                    `json:"defenseMinutes,omitempty"`
+	Status           string                 `json:"status"`
+	StartedAt        string                 `json:"startedAt,omitempty"`
+	Deadline         string                 `json:"deadline,omitempty"`
+	FrozenAt         string                 `json:"frozenAt,omitempty"`
+	RemainingSeconds int64                  `json:"remainingSeconds"`
+	Draft            InterviewDraft         `json:"draft"`
+	ArtifactHash     string                 `json:"artifactHash,omitempty"`
+	Verdict          *InterviewVerdict      `json:"verdict,omitempty"`
+	Rating           *InterviewRating       `json:"rating,omitempty"`
+	LLMReview        *InterviewLLMReview    `json:"llmReview,omitempty"`
+	NotesSummary     *InterviewNotesSummary `json:"notesSummary,omitempty"`
+	Outcome          float64                `json:"outcome"`
+	IntegrityFlags   []string               `json:"integrityFlags,omitempty"`
 }
 
 // InterviewSession is the durable snapshot the server owns.
@@ -210,6 +222,8 @@ type InterviewReportRound struct {
 	Notes    string   `json:"notes,omitempty"`
 	// LLMReview is the LLM interviewer's review, kept alongside the human one.
 	LLMReview *InterviewLLMReview `json:"llmReview,omitempty"`
+	// NotesSummary is the reviewer-facing summary of the candidate's notes.
+	NotesSummary *InterviewNotesSummary `json:"notesSummary,omitempty"`
 }
 
 // InterviewReport is the artifact the interviewer and candidate receive.
@@ -608,8 +622,10 @@ func handleInterviewRoutes(w http.ResponseWriter, r *http.Request) {
 			handleRoundRun(w, r, id, parts[2])
 		case "finish":
 			handleRoundFinish(w, r, id, parts[2])
-		case "ai-rating", "llm-review":
+		case "llm-review":
 			handleRoundLLMReview(w, r, id, parts[2])
+		case "notes-summary":
+			handleRoundNotesSummary(w, r, id, parts[2])
 		default:
 			writeJSONError(w, http.StatusNotFound, "unknown round action")
 		}
@@ -1735,6 +1751,83 @@ func parseRatingJSON(raw string) (map[string]int, string, error) {
 	}, strings.TrimSpace(parsed.Notes), nil
 }
 
+// buildNotesSummaryPrompt turns the candidate's own words into a reviewer-facing summary.
+// It is told to use only what the notes say, so it cannot invent reasoning that was never
+// expressed. Private fixtures and expected output are never included.
+func buildNotesSummaryPrompt(round *InterviewRound) string {
+	var b strings.Builder
+	b.WriteString("Summarise a candidate's spoken notes for a technical interviewer who was not present.\n")
+	b.WriteString("Use only what the notes say. Do not invent reasoning they did not express.\n\n")
+	fmt.Fprintf(&b, "Round: %s\n\n", round.Title)
+	b.WriteString("Candidate notes:\n")
+	b.WriteString(round.Draft.Notes)
+	b.WriteString("\n\nWrite 3 to 6 short bullet points covering what they considered, the decisions they made, ")
+	b.WriteString("and anything left uncertain. End with one sentence on where a reviewer should probe.\n")
+	b.WriteString("Reply with the bullets only, no preamble.\n")
+	return b.String()
+}
+
+// handleRoundNotesSummary summarises the candidate's notes so a reviewer can skim them. It
+// requires a frozen round so the notes it summarises cannot change underneath it, and a
+// provider outage is recorded rather than failing the request.
+func handleRoundNotesSummary(w http.ResponseWriter, r *http.Request, id, rid string) {
+	interviewMu.Lock()
+	defer interviewMu.Unlock()
+
+	s, err := loadSession(id)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	round := findRound(s, rid)
+	if round == nil {
+		writeJSONError(w, http.StatusNotFound, "round not found")
+		return
+	}
+	persistDeadlineFreezes(s, enforceDeadlines(s))
+
+	if round.Status != roundFrozen {
+		writeJSONError(w, http.StatusConflict, "round must be frozen before its notes can be summarised")
+		return
+	}
+	if strings.TrimSpace(round.Draft.Notes) == "" {
+		writeJSONError(w, http.StatusBadRequest, "there are no notes to summarise")
+		return
+	}
+
+	providerID, modelID := selectionForSession(s)
+	summary := &InterviewNotesSummary{
+		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		Provider:    providerID,
+		Model:       modelID,
+		Status:      "complete",
+	}
+
+	raw, providerErr := completeForSession(s, llmRequest{
+		System:      "You summarise interview notes faithfully and briefly. You never add reasoning the candidate did not state.",
+		Prompt:      buildNotesSummaryPrompt(round),
+		Temperature: 0.2,
+	})
+	if providerErr != nil {
+		summary.Status = "error"
+		summary.Error = providerErr.Error()
+		summary.Summary = "The summary is unavailable: " + providerErr.Error()
+	} else {
+		summary.Summary = strings.TrimSpace(raw)
+	}
+
+	round.NotesSummary = summary
+	if err := saveSession(s); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	appendEvent(id, "NotesSummarised", map[string]interface{}{
+		"roundId": rid, "status": summary.Status, "provider": providerID, "model": modelID,
+	})
+	hydrateClock(s)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"session": s, "notesSummary": summary})
+}
+
 // handleRoundLLMReview asks the LLM for its own interviewer review of a frozen round. It is
 // a first-class review, so it can be regenerated at any time and needs no approval. A
 // provider or parse failure is recorded on the review and still returns 200, so an outage
@@ -1832,6 +1925,7 @@ func buildReport(s *InterviewSession) *InterviewReport {
 			row.Notes = round.Rating.Notes
 		}
 		row.LLMReview = round.LLMReview
+		row.NotesSummary = round.NotesSummary
 		report.Rounds = append(report.Rounds, row)
 
 		if complete {

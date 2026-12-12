@@ -15,7 +15,8 @@ import {
   publishReport,
   sendAssistantMessage,
   recordAssistantDecision,
-  generateLLMReview
+  generateLLMReview,
+  summarizeNotes
 } from '../interviewApi'
 
 function getTheme(isDarkMode) {
@@ -185,6 +186,11 @@ export default function InterviewSession({ isDarkMode }) {
   const [ratingsByRound, setRatingsByRound] = useState({})
   const [assistantByRound, setAssistantByRound] = useState({})
   const [assistantInput, setAssistantInput] = useState('')
+  // Browser dictation. Web Speech is free, needs no key, and keeps audio on the device.
+  const recognitionRef = useRef(null)
+  const [listeningByRound, setListeningByRound] = useState({})
+  const speechSupported = typeof window !== 'undefined' &&
+    Boolean(window.SpeechRecognition || window.webkitSpeechRecognition)
   // Tracks what the human did with each AI draft: '', 'accepted', 'edited' or 'rejected'.
   // The code editor is the default; the plain scratchpad stays available as a fallback.
   const [useScratchpad, setUseScratchpad] = useState(false)
@@ -193,6 +199,12 @@ export default function InterviewSession({ isDarkMode }) {
   const [showReport, setShowReport] = useState(false)
 
   const [busyAction, setBusyAction] = useState('')
+  // Stop dictation if the component goes away, so a microphone is never left open.
+  useEffect(() => () => {
+    if (recognitionRef.current) {
+      try { recognitionRef.current.stop() } catch (err) { /* already stopped */ }
+    }
+  }, [])
   const [errorMessage, setErrorMessage] = useState('')
   const [statusMessage, setStatusMessage] = useState('')
 
@@ -526,6 +538,83 @@ export default function InterviewSession({ isDarkMode }) {
     } catch (err) {
       if (!mountedRef.current) return
       setErrorMessage(err.message || 'Failed to finish round.')
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction('')
+      }
+    }
+  }
+
+  const handleToggleDictation = (round) => {
+    if (!round || !speechSupported) return
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition
+
+    if (listeningByRound[round.id]) {
+      if (recognitionRef.current) {
+        try { recognitionRef.current.stop() } catch (err) { /* already stopped */ }
+      }
+      setListeningByRound((prev) => ({ ...prev, [round.id]: false }))
+      return
+    }
+
+    const recognition = new Recognition()
+    recognition.continuous = true
+    recognition.interimResults = false
+    recognition.lang = 'en-US'
+
+    recognition.onresult = (event) => {
+      let spoken = ''
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        if (event.results[i].isFinal) {
+          spoken += event.results[i][0].transcript + ' '
+        }
+      }
+      if (!spoken.trim()) return
+      // Append into the same notes field the candidate can edit, so speech and typing
+      // produce one record rather than two that can drift apart.
+      setDraftsByRound((prev) => {
+        const current = prev[round.id] || buildInitialDraft(round)
+        const prefix = current.notes && current.notes.trim() ? current.notes.replace(/\s*$/, ' ') : ''
+        return { ...prev, [round.id]: { ...current, notes: prefix + spoken.trim() } }
+      })
+    }
+    recognition.onerror = (event) => {
+      setErrorMessage(`Dictation stopped: ${event.error || 'unknown error'}`)
+      setListeningByRound((prev) => ({ ...prev, [round.id]: false }))
+    }
+    recognition.onend = () => {
+      setListeningByRound((prev) => ({ ...prev, [round.id]: false }))
+    }
+
+    recognitionRef.current = recognition
+    try {
+      recognition.start()
+      setListeningByRound((prev) => ({ ...prev, [round.id]: true }))
+    } catch (err) {
+      setErrorMessage('Could not start dictation.')
+    }
+  }
+
+  const handleNotesSummary = async (round) => {
+    if (!session || !round || busyAction) return
+    setBusyAction(`summary-${round.id}`)
+    setErrorMessage('')
+    setStatusMessage('')
+    try {
+      const data = await summarizeNotes(session.id, round.id)
+      if (!mountedRef.current) return
+      if (data && data.session) {
+        applySession(data.session, false)
+      }
+      const summary = data && data.notesSummary
+      if (summary && summary.status === 'error') {
+        setErrorMessage(summary.summary || 'The summary is unavailable.')
+      } else {
+        setStatusMessage('Notes summarised for the reviewer.')
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to summarise notes.')
     } finally {
       if (mountedRef.current) {
         setBusyAction('')
@@ -1187,14 +1276,35 @@ export default function InterviewSession({ isDarkMode }) {
             )}
 
             <div>
-              <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '6px', color: theme.textSecondary }}>
-                Notes
-              </label>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', gap: '8px', flexWrap: 'wrap' }}>
+                <label style={{ fontSize: '12px', fontWeight: '600', color: theme.textSecondary }}>
+                  Notes
+                </label>
+                {speechSupported ? (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleDictation(round)}
+                    disabled={isBusy}
+                    style={{
+                      ...buttonStyle(listeningByRound[round.id] ? 'danger' : 'secondary', isBusy),
+                      padding: '4px 10px',
+                      fontSize: '11px'
+                    }}
+                    title="Dictate your notes instead of typing"
+                  >
+                    {listeningByRound[round.id] ? 'Stop dictation' : 'Dictate'}
+                  </button>
+                ) : (
+                  <span style={{ fontSize: '11px', color: theme.textSecondary }}>
+                    Dictation is not available in this browser
+                  </span>
+                )}
+              </div>
               <textarea
                 value={draft.notes}
                 onChange={(e) => updateDraftField(round.id, 'notes', e.target.value, round)}
                 rows={isCodeOrModeling ? 5 : 12}
-                placeholder="Write your reasoning, trade-offs, verification steps, or response here..."
+                placeholder="Type, or dictate with the button above. Capture your reasoning, trade-offs and anything you are unsure about."
                 style={{
                   ...inputStyle,
                   lineHeight: '1.5',
@@ -1417,6 +1527,60 @@ export default function InterviewSession({ isDarkMode }) {
                     </div>
                   )}
                 </div>
+              )}
+            </div>
+
+            {/* Reviewer-facing summary of the candidate's notes. */}
+            <div style={{
+              padding: '16px',
+              borderRadius: '8px',
+              border: `1px solid ${theme.border}`,
+              backgroundColor: theme.background,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px'
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                <span style={{ fontSize: '14px', fontWeight: '700' }}>Notes Summary for the Reviewer</span>
+                <button
+                  type="button"
+                  onClick={() => handleNotesSummary(round)}
+                  disabled={isBusy || !draft.notes || !draft.notes.trim()}
+                  style={buttonStyle('secondary', isBusy)}
+                  title={!draft.notes || !draft.notes.trim() ? 'There are no notes to summarise' : 'Summarise the candidate notes'}
+                >
+                  {busyAction === `summary-${round.id}` ? 'Summarising...' : (round.notesSummary ? 'Regenerate summary' : 'Summarise notes')}
+                </button>
+              </div>
+
+              <div style={{ fontSize: '11px', color: theme.textSecondary }}>
+                Turns the candidate's own words into a short summary so a reviewer who was not present can skim it.
+              </div>
+
+              {!round.notesSummary && (
+                <div style={{ fontSize: '12px', color: theme.textSecondary }}>
+                  No summary yet.
+                </div>
+              )}
+
+              {round.notesSummary && (
+                <>
+                  <div style={{
+                    padding: '10px',
+                    borderRadius: '6px',
+                    border: `1px solid ${round.notesSummary.status === 'error' ? theme.error : theme.border}`,
+                    backgroundColor: theme.surface,
+                    fontSize: '13px',
+                    whiteSpace: 'pre-wrap',
+                    lineHeight: '1.5'
+                  }}>
+                    {round.notesSummary.summary || '(empty)'}
+                  </div>
+                  <div style={{ fontSize: '11px', color: theme.textSecondary }}>
+                    {round.notesSummary.provider}{round.notesSummary.model ? `/${round.notesSummary.model}` : ''}
+                    {round.notesSummary.generatedAt ? ` at ${round.notesSummary.generatedAt}` : ''}
+                  </div>
+                </>
               )}
             </div>
 

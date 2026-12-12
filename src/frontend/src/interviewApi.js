@@ -97,6 +97,13 @@ export function generateLLMReview(id, rid) {
   )
 }
 
+export function summarizeNotes(id, rid) {
+  return postJson(
+    `${BASE_URL}/${encodeURIComponent(id)}/rounds/${encodeURIComponent(rid)}/notes-summary`,
+    {}
+  )
+}
+
 export function getReport(id) {
   return request(`${BASE_URL}/${encodeURIComponent(id)}/report`, { method: 'GET' })
 }
