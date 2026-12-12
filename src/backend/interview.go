@@ -50,6 +50,9 @@ type InterviewTemplate struct {
 	Evaluator       string   `json:"evaluator"`
 	SandboxProfile  string   `json:"sandboxProfile,omitempty"`
 	DatasetDir      string   `json:"datasetDir,omitempty"`
+	ReviewDiff      string   `json:"reviewDiff,omitempty"`
+	StarterDir      string   `json:"starterDir,omitempty"`
+	Sections        []string `json:"sections,omitempty"`
 	Rubric          []string `json:"rubric,omitempty"`
 }
 
@@ -58,7 +61,18 @@ type InterviewDraft struct {
 	Language string            `json:"language"`
 	Files    map[string]string `json:"files"`
 	Notes    string            `json:"notes"`
+	// ReviewComments are line-anchored findings on a fixed diff.
+	ReviewComments []ReviewComment `json:"reviewComments,omitempty"`
+	// Sections are answers to the structured prompts of a design round.
+	Sections map[string]string `json:"sections,omitempty"`
 	SavedAt  string            `json:"savedAt,omitempty"`
+}
+
+// ReviewComment is one finding on a fixed diff. Line is 1-based within the diff.
+type ReviewComment struct {
+	Line     int    `json:"line"`
+	Severity string `json:"severity"`
+	Comment  string `json:"comment"`
 }
 
 // InterviewTestSummary is a redacted per-test line. Expected and actual output are
@@ -86,20 +100,26 @@ type InterviewRating struct {
 
 // InterviewRound is one round of one session, snapshot at creation.
 type InterviewRound struct {
-	ID               string            `json:"id"`
-	Title            string            `json:"title"`
-	Primitive        string            `json:"primitive"`
-	DurationMinutes  int               `json:"durationMinutes"`
-	Weight           int               `json:"weight"`
-	AIPolicy         string            `json:"aiPolicy"`
-	Language         string            `json:"language"`
-	Statement        string            `json:"statement"`
-	Rubric           []string          `json:"rubric,omitempty"`
-	ProblemID        string            `json:"problemId,omitempty"`
-	PrivateFixture   string            `json:"privateFixture,omitempty"`
-	Evaluator        string            `json:"evaluator"`
-	SandboxProfile   string            `json:"sandboxProfile,omitempty"`
-	DatasetDir       string            `json:"datasetDir,omitempty"`
+	ID              string   `json:"id"`
+	Title           string   `json:"title"`
+	Primitive       string   `json:"primitive"`
+	DurationMinutes int      `json:"durationMinutes"`
+	Weight          int      `json:"weight"`
+	AIPolicy        string   `json:"aiPolicy"`
+	Language        string   `json:"language"`
+	Statement       string   `json:"statement"`
+	Rubric          []string `json:"rubric,omitempty"`
+	ProblemID       string   `json:"problemId,omitempty"`
+	PrivateFixture  string   `json:"privateFixture,omitempty"`
+	Evaluator       string   `json:"evaluator"`
+	SandboxProfile  string   `json:"sandboxProfile,omitempty"`
+	DatasetDir      string   `json:"datasetDir,omitempty"`
+	ReviewDiff      string   `json:"reviewDiff,omitempty"`
+	StarterDir      string   `json:"starterDir,omitempty"`
+	Sections        []string `json:"sections,omitempty"`
+	// ReviewLines is the fixed diff, snapshotted so a later fixture edit cannot rewrite
+	// a session already in progress.
+	ReviewLines      []string          `json:"reviewLines,omitempty"`
 	Status           string            `json:"status"`
 	StartedAt        string            `json:"startedAt,omitempty"`
 	Deadline         string            `json:"deadline,omitempty"`
@@ -160,8 +180,10 @@ const (
 	roundActive  = "active"
 	roundFrozen  = "frozen"
 
-	maxDraftFiles    = 16
-	maxDraftFileSize = 1 << 20
+	maxDraftFiles        = 16
+	maxDraftFileSize     = 1 << 20
+	maxReviewComments    = 100
+	maxReviewCommentSize = 2000
 )
 
 // interviewRoot is the on-disk home of tracks, templates, private fixtures and sessions.
@@ -447,7 +469,7 @@ func handleInterviewsRoot(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, "track references missing template: "+rid)
 			return
 		}
-		session.Rounds = append(session.Rounds, &InterviewRound{
+		round := &InterviewRound{
 			ID:              tmpl.ID,
 			Title:           tmpl.Title,
 			Primitive:       tmpl.Primitive,
@@ -462,9 +484,14 @@ func handleInterviewsRoot(w http.ResponseWriter, r *http.Request) {
 			Evaluator:       tmpl.Evaluator,
 			SandboxProfile:  tmpl.SandboxProfile,
 			DatasetDir:      tmpl.DatasetDir,
+			ReviewDiff:      tmpl.ReviewDiff,
+			StarterDir:      tmpl.StarterDir,
+			Sections:        tmpl.Sections,
 			Status:          roundPending,
 			Draft:           InterviewDraft{Language: tmpl.Language, Files: map[string]string{}, Notes: ""},
-		})
+		}
+		hydrateRoundArtifacts(round)
+		session.Rounds = append(session.Rounds, round)
 	}
 
 	interviewMu.Lock()
@@ -621,9 +648,11 @@ func handleRoundStart(w http.ResponseWriter, r *http.Request, id, rid string) {
 // decodeDraftPayload reads the optional files/notes/language of a round command.
 func decodeDraftPayload(w http.ResponseWriter, r *http.Request) (InterviewDraft, bool) {
 	var req struct {
-		Files    map[string]string `json:"files"`
-		Notes    string            `json:"notes"`
-		Language string            `json:"language"`
+		Files          map[string]string `json:"files"`
+		Notes          string            `json:"notes"`
+		Language       string            `json:"language"`
+		ReviewComments []ReviewComment   `json:"reviewComments"`
+		Sections       map[string]string `json:"sections"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxDraftFiles*maxDraftFileSize)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad request: "+err.Error())
@@ -643,7 +672,56 @@ func decodeDraftPayload(w http.ResponseWriter, r *http.Request) (InterviewDraft,
 			return InterviewDraft{}, false
 		}
 	}
-	return InterviewDraft{Language: req.Language, Files: req.Files, Notes: req.Notes}, true
+	if len(req.ReviewComments) > maxReviewComments {
+		writeJSONError(w, http.StatusBadRequest, "too many review comments")
+		return InterviewDraft{}, false
+	}
+	for _, c := range req.ReviewComments {
+		if len(c.Comment) > maxReviewCommentSize {
+			writeJSONError(w, http.StatusBadRequest, "review comment too long")
+			return InterviewDraft{}, false
+		}
+	}
+	return InterviewDraft{
+		Language:       req.Language,
+		Files:          req.Files,
+		Notes:          req.Notes,
+		ReviewComments: req.ReviewComments,
+		Sections:       req.Sections,
+	}, true
+}
+
+// validateDraftForRound rejects findings that do not point at a real diff line and
+// section answers that do not answer a prompt the round actually asked.
+func validateDraftForRound(round *InterviewRound, d InterviewDraft) error {
+	for _, c := range d.ReviewComments {
+		if c.Line < 1 || c.Line > len(round.ReviewLines) {
+			return fmt.Errorf("comment line %d is outside the diff (1-%d)", c.Line, len(round.ReviewLines))
+		}
+		if strings.TrimSpace(c.Comment) == "" {
+			return fmt.Errorf("comment on line %d is empty", c.Line)
+		}
+		switch c.Severity {
+		case "low", "medium", "high":
+		default:
+			return fmt.Errorf("unknown severity %q", c.Severity)
+		}
+	}
+	for name := range d.Sections {
+		if !containsString(round.Sections, name) {
+			return fmt.Errorf("unknown section %q", name)
+		}
+	}
+	return nil
+}
+
+func containsString(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
 }
 
 // applyDraft merges a payload into the round's stored draft.
@@ -656,6 +734,12 @@ func applyDraft(round *InterviewRound, in InterviewDraft) {
 	}
 	if in.Notes != "" {
 		round.Draft.Notes = in.Notes
+	}
+	if in.ReviewComments != nil {
+		round.Draft.ReviewComments = in.ReviewComments
+	}
+	if in.Sections != nil {
+		round.Draft.Sections = in.Sections
 	}
 	round.Draft.SavedAt = time.Now().UTC().Format(time.RFC3339)
 }
@@ -684,6 +768,10 @@ func handleRoundDraft(w http.ResponseWriter, r *http.Request, id, rid string) {
 	}
 	in, ok := decodeDraftPayload(w, r)
 	if !ok {
+		return
+	}
+	if err := validateDraftForRound(round, in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	applyDraft(round, in)
@@ -723,6 +811,10 @@ func handleRoundRun(w http.ResponseWriter, r *http.Request, id, rid string) {
 
 	in, ok := decodeDraftPayload(w, r)
 	if !ok {
+		return
+	}
+	if err := validateDraftForRound(round, in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	applyDraft(round, in)
@@ -790,6 +882,63 @@ func resolveInterviewBundle(ref string) (string, error) {
 	}
 	segs := append([]string{"private"}, strings.Split(ref, "/")...)
 	return safeJoin(interviewRoot(), segs...)
+}
+
+// hydrateRoundArtifacts snapshots the round's read-only inputs: the fixed diff a review
+// round is shown, and the starter files a debug round begins from.
+func hydrateRoundArtifacts(round *InterviewRound) {
+	if round.PrivateFixture == "" {
+		return
+	}
+	bundle, err := resolveInterviewBundle(round.PrivateFixture)
+	if err != nil {
+		return
+	}
+
+	if round.ReviewDiff != "" {
+		p, joinErr := safeJoin(bundle, round.ReviewDiff)
+		if joinErr == nil {
+			if raw, readErr := os.ReadFile(p); readErr == nil {
+				round.ReviewLines = splitLines(string(raw))
+			}
+		}
+	}
+
+	if round.StarterDir != "" && len(round.Draft.Files) == 0 {
+		dir, joinErr := safeJoin(bundle, round.StarterDir)
+		if joinErr == nil {
+			if files, readErr := readDirFiles(dir); readErr == nil {
+				round.Draft.Files = files
+			}
+		}
+	}
+}
+
+func splitLines(raw string) []string {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+func readDirFiles(dir string) (map[string]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	files := make(map[string]string)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		raw, readErr := os.ReadFile(filepath.Join(dir, e.Name()))
+		if readErr != nil {
+			return nil, readErr
+		}
+		files[e.Name()] = string(raw)
+	}
+	return files, nil
 }
 
 func writeSubmissionFiles(dir string, files map[string]string) error {
@@ -903,6 +1052,10 @@ func handleRoundFinish(w http.ResponseWriter, r *http.Request, id, rid string) {
 
 	in, ok := decodeDraftPayload(w, r)
 	if !ok {
+		return
+	}
+	if err := validateDraftForRound(round, in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	applyDraft(round, in)

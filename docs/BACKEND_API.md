@@ -607,7 +607,32 @@ trusted from a request or echoed back into a decision.
 | `language` | string | Draft language; an empty value leaves the stored one unchanged. | client |
 | `files` | map[string]string | File name to content. At most 16 files, each at most 1 MiB, and each name must be a base name with no path separator. When present it replaces the whole set. | client |
 | `notes` | string | Free-text notes; an empty value leaves the stored one unchanged. | client |
+| `reviewComments` | `[]ReviewComment` | Line-anchored findings for a `review` round. When present it replaces the whole set. | client |
+| `sections` | map[string]string | Answers keyed by prompt for a `design` round. When present it replaces the whole set. | client |
 | `savedAt` | string | RFC 3339 time of the last write. | server |
+
+#### `ReviewComment`
+
+| Field | Type | Meaning | Owner |
+| --- | --- | --- | --- |
+| `line` | int | 1-based line number in the round's `reviewLines`. Must be within `1..len(reviewLines)`. | client |
+| `severity` | string | One of `low`, `medium`, `high`. | client |
+| `comment` | string | Non-empty, at most 2000 characters. | client |
+
+At most 100 findings per round. A finding whose `line` is outside the diff, an unknown
+`severity`, or an empty `comment` is rejected with `400`.
+
+#### Round artifacts
+
+Some round types carry read-only inputs, snapshotted into the session at creation so a
+later fixture edit cannot rewrite a session in progress.
+
+| Round field | Type | Meaning |
+| --- | --- | --- |
+| `reviewLines` | `[]string` | The fixed diff a `review` round is shown, one entry per line. |
+| `sections` | `[]string` | The structured prompts a `design` round asks. `sections` in a draft may only use these keys. |
+| `reviewDiff` | string | Path of the diff inside the private fixture. |
+| `starterDir` | string | Directory inside the private fixture whose files seed the draft, used by `debug` rounds. |
 
 #### `InterviewVerdict`
 

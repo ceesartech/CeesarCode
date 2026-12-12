@@ -1,0 +1,44 @@
+diff --git a/app/webhooks.py b/app/webhooks.py
+new file mode 100644
+index 0000000..3f2a1b7
+--- /dev/null
++++ b/app/webhooks.py
+@@ -0,0 +1,38 @@
++import json
++import sqlite3
++
++import requests
++from flask import Flask, request
++
++app = Flask(__name__)
++
++
++@app.route("/webhook/orders", methods=["POST"])
++def orders_webhook():
++    payload = json.loads(request.data)
++    order_id = payload["order_id"]
++    status = payload["status"]
++
++    conn = sqlite3.connect("orders.db")
++    cursor = conn.cursor()
++    cursor.execute(
++        f"UPDATE orders SET status = '{status}' WHERE id = {order_id}"
++    )
++    conn.commit()
++
++    notify_url = payload.get("notify_url", "https://hooks.internal/orders")
++    try:
++        requests.post(
++            notify_url,
++            json={"order_id": order_id, "status": status},
++            timeout=5,
++        )
++    except Exception:
++        pass
++
++    return {"ok": True}, 200
++
++
++@app.route("/webhook/orders/health", methods=["GET"])
++def health():
++    return {"ok": True}, 200

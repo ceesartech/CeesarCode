@@ -71,7 +71,31 @@ function buildInitialDraft(round) {
   const fileName = fileNames.length > 0 ? fileNames[0] : defaultFileName(language)
   const code = fileNames.length > 0 ? (files[fileName] || '') : ''
   const notes = draft.notes || ''
-  return { fileName, code, notes, language }
+  const reviewComments = Array.isArray(draft.reviewComments) ? draft.reviewComments : []
+  const sections = draft.sections && typeof draft.sections === 'object' ? draft.sections : {}
+  return { fileName, code, notes, language, reviewComments, sections }
+}
+
+// A ```math fenced block is rendered as preformatted text. This is deliberate: it is
+// fully offline, and no typesetting library is pulled in from a CDN.
+function splitMathBlocks(text) {
+  const parts = []
+  const source = typeof text === 'string' ? text : ''
+  const fence = /```(?:math)?\n([\s\S]*?)```/g
+  let last = 0
+  let match = fence.exec(source)
+  while (match) {
+    if (match.index > last) {
+      parts.push({ kind: 'text', value: source.slice(last, match.index) })
+    }
+    parts.push({ kind: 'math', value: match[1] })
+    last = fence.lastIndex
+    match = fence.exec(source)
+  }
+  if (last < source.length) {
+    parts.push({ kind: 'text', value: source.slice(last) })
+  }
+  return parts
 }
 
 function buildInitialRating(round) {
@@ -278,12 +302,56 @@ export default function InterviewSession({ isDarkMode }) {
   const buildPayloadForRound = (round) => {
     const draft = draftsByRound[round.id] || buildInitialDraft(round)
     const isCodeRound = round.primitive === 'code' || round.primitive === 'modeling'
+    const isReviewRound = round.primitive === 'review'
     const files = isCodeRound ? { [draft.fileName]: draft.code } : {}
-    return {
+    const payload = {
       files,
       notes: draft.notes,
       language: draft.language
     }
+    if (isReviewRound) {
+      payload.reviewComments = Array.isArray(draft.reviewComments) ? draft.reviewComments : []
+    }
+    if (round.primitive === 'design') {
+      payload.sections = draft.sections || {}
+    }
+    return payload
+  }
+
+  const updateReviewComment = (roundId, index, field, value, fallbackRound) => {
+    setDraftsByRound((prev) => {
+      const current = prev[roundId] || buildInitialDraft(fallbackRound)
+      const comments = Array.isArray(current.reviewComments) ? current.reviewComments.slice() : []
+      const existing = comments[index] || { line: 1, severity: 'medium', comment: '' }
+      comments[index] = { ...existing, [field]: value }
+      return { ...prev, [roundId]: { ...current, reviewComments: comments } }
+    })
+  }
+
+  const addReviewComment = (roundId, fallbackRound) => {
+    setDraftsByRound((prev) => {
+      const current = prev[roundId] || buildInitialDraft(fallbackRound)
+      const comments = Array.isArray(current.reviewComments) ? current.reviewComments.slice() : []
+      comments.push({ line: 1, severity: 'medium', comment: '' })
+      return { ...prev, [roundId]: { ...current, reviewComments: comments } }
+    })
+  }
+
+  const removeReviewComment = (roundId, index, fallbackRound) => {
+    setDraftsByRound((prev) => {
+      const current = prev[roundId] || buildInitialDraft(fallbackRound)
+      const comments = Array.isArray(current.reviewComments) ? current.reviewComments.slice() : []
+      comments.splice(index, 1)
+      return { ...prev, [roundId]: { ...current, reviewComments: comments } }
+    })
+  }
+
+  const updateSectionField = (roundId, name, value, fallbackRound) => {
+    setDraftsByRound((prev) => {
+      const current = prev[roundId] || buildInitialDraft(fallbackRound)
+      const sections = { ...(current.sections || {}), [name]: value }
+      return { ...prev, [roundId]: { ...current, sections } }
+    })
   }
 
   const handleStartRound = async (round) => {
@@ -671,6 +739,7 @@ export default function InterviewSession({ isDarkMode }) {
     const ratingForm = ratingsByRound[round.id] || buildInitialRating(round)
     const isCodeOrModeling = round.primitive === 'code' || round.primitive === 'modeling'
     const isDesign = round.primitive === 'design'
+    const isReview = round.primitive === 'review'
     const rubricItems = Array.isArray(round.rubric) ? round.rubric : []
     const remSeconds = typeof remainingByRound[round.id] === 'number'
       ? remainingByRound[round.id]
@@ -730,10 +799,30 @@ export default function InterviewSession({ isDarkMode }) {
               backgroundColor: theme.background,
               border: `1px solid ${theme.border}`,
               fontSize: '13px',
-              lineHeight: '1.5',
-              whiteSpace: 'pre-wrap'
+              lineHeight: '1.5'
             }}>
-              {round.statement}
+              {splitMathBlocks(round.statement).map((part, idx) => (
+                part.kind === 'math' ? (
+                  <pre
+                    key={`stmt-math-${round.id}-${idx}`}
+                    style={{
+                      margin: '8px 0',
+                      padding: '8px',
+                      borderRadius: '4px',
+                      backgroundColor: theme.codeBackground,
+                      color: theme.text,
+                      fontFamily: '"SF Mono", Monaco, Consolas, monospace',
+                      fontSize: '12px',
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word'
+                    }}
+                  >
+                    {part.value}
+                  </pre>
+                ) : (
+                  <span key={`stmt-text-${round.id}-${idx}`} style={{ whiteSpace: 'pre-wrap' }}>{part.value}</span>
+                )
+              ))}
             </div>
           )}
 
@@ -789,15 +878,110 @@ export default function InterviewSession({ isDarkMode }) {
             gap: '14px'
           }}>
             {isDesign && (
-              <div style={{
-                padding: '10px 12px',
-                borderRadius: '6px',
-                border: `1px solid ${theme.warning}`,
-                backgroundColor: isDarkMode ? 'rgba(251, 191, 36, 0.1)' : '#FFFBEB',
-                color: theme.warning,
-                fontSize: '12px'
-              }}>
-                Note: The diagram canvas is out of scope for this round type in v1. Use the notes area below for your design.
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div style={{
+                  padding: '10px 12px',
+                  borderRadius: '6px',
+                  border: `1px solid ${theme.warning}`,
+                  backgroundColor: isDarkMode ? 'rgba(251, 191, 36, 0.1)' : '#FFFBEB',
+                  color: theme.warning,
+                  fontSize: '12px'
+                }}>
+                  Note: The diagram canvas is out of scope for this round type in v1. Answer each section below.
+                </div>
+                {(Array.isArray(round.sections) ? round.sections : []).map((name) => (
+                  <div key={`section-${round.id}-${name}`}>
+                    <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '6px', color: theme.textSecondary }}>
+                      {name}
+                    </label>
+                    <textarea
+                      value={(draft.sections && draft.sections[name]) || ''}
+                      onChange={(e) => updateSectionField(round.id, name, e.target.value, round)}
+                      rows={4}
+                      placeholder={`Answer: ${name}`}
+                      style={{ ...inputStyle, lineHeight: '1.5', resize: 'vertical' }}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {isReview && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div style={{ fontSize: '12px', fontWeight: '600', color: theme.textSecondary }}>Fixed diff</div>
+                <div style={{
+                  maxHeight: '320px',
+                  overflow: 'auto',
+                  border: `1px solid ${theme.border}`,
+                  borderRadius: '6px',
+                  backgroundColor: theme.codeBackground
+                }}>
+                  {(Array.isArray(round.reviewLines) ? round.reviewLines : []).map((line, idx) => (
+                    <div
+                      key={`diff-${round.id}-${idx}`}
+                      style={{
+                        display: 'flex',
+                        gap: '10px',
+                        fontFamily: '"SF Mono", Monaco, Consolas, monospace',
+                        fontSize: '12px',
+                        padding: '1px 8px',
+                        whiteSpace: 'pre'
+                      }}
+                    >
+                      <span style={{ color: theme.textSecondary, width: '40px', textAlign: 'right', flexShrink: 0 }}>{idx + 1}</span>
+                      <span style={{ color: line.startsWith('+') ? theme.success : (line.startsWith('-') ? theme.error : theme.text) }}>{line}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: '12px', fontWeight: '600', color: theme.textSecondary }}>Findings</span>
+                  <button
+                    type="button"
+                    onClick={() => addReviewComment(round.id, round)}
+                    disabled={isBusy}
+                    style={buttonStyle('secondary', isBusy)}
+                  >
+                    Add finding
+                  </button>
+                </div>
+
+                {(Array.isArray(draft.reviewComments) ? draft.reviewComments : []).map((c, idx) => (
+                  <div key={`comment-${round.id}-${idx}`} style={{ display: 'flex', gap: '8px', alignItems: 'flex-start', flexWrap: 'wrap' }}>
+                    <input
+                      type="number"
+                      min="1"
+                      max={Array.isArray(round.reviewLines) && round.reviewLines.length > 0 ? round.reviewLines.length : 1}
+                      value={c.line}
+                      onChange={(e) => updateReviewComment(round.id, idx, 'line', parseInt(e.target.value, 10) || 1, round)}
+                      style={{ ...inputStyle, width: '80px' }}
+                    />
+                    <select
+                      value={c.severity}
+                      onChange={(e) => updateReviewComment(round.id, idx, 'severity', e.target.value, round)}
+                      style={{ ...inputStyle, width: '120px' }}
+                    >
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={c.comment}
+                      onChange={(e) => updateReviewComment(round.id, idx, 'comment', e.target.value, round)}
+                      placeholder="What is wrong, and what should the author verify?"
+                      style={{ ...inputStyle, flex: '1 1 240px' }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removeReviewComment(round.id, idx, round)}
+                      disabled={isBusy}
+                      style={buttonStyle('danger', isBusy)}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
 
