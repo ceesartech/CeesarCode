@@ -92,11 +92,26 @@ type InterviewVerdict struct {
 	Tests   []InterviewTestSummary `json:"tests"`
 }
 
-// InterviewRating is the interviewer's evidence-backed judgment for one round.
+// InterviewRating is the interviewer's evidence-backed judgment for one round. It is the
+// only rating that counts toward the score; an AI draft never does on its own.
 type InterviewRating struct {
 	Dimensions map[string]int `json:"dimensions"`
 	Notes      string         `json:"notes"`
 	RatedAt    string         `json:"ratedAt"`
+	// AIDecision records what the human did with the AI draft, if one existed.
+	AIDecision string `json:"aiDecision,omitempty"`
+}
+
+// InterviewAIDraft is the LLM's proposed rating. It is advisory: it is shown next to the
+// human rating, never substituted for it. Status is draft, accepted, edited, rejected or
+// error. An error keeps the provider outage visible without failing the round.
+type InterviewAIDraft struct {
+	Dimensions  map[string]int `json:"dimensions,omitempty"`
+	Notes       string         `json:"notes"`
+	Model       string         `json:"model,omitempty"`
+	GeneratedAt string         `json:"generatedAt"`
+	Status      string         `json:"status"`
+	Error       string         `json:"error,omitempty"`
 }
 
 // InterviewRound is one round of one session, snapshot at creation.
@@ -132,6 +147,7 @@ type InterviewRound struct {
 	ArtifactHash     string            `json:"artifactHash,omitempty"`
 	Verdict          *InterviewVerdict `json:"verdict,omitempty"`
 	Rating           *InterviewRating  `json:"rating,omitempty"`
+	AIDraft          *InterviewAIDraft `json:"aiDraft,omitempty"`
 	Outcome          float64           `json:"outcome"`
 	IntegrityFlags   []string          `json:"integrityFlags,omitempty"`
 }
@@ -187,6 +203,9 @@ type InterviewReportRound struct {
 	Complete     bool     `json:"complete"`
 	Evidence     []string `json:"evidence"`
 	Notes        string   `json:"notes,omitempty"`
+	// AIDraft is the LLM proposal, kept alongside the human rating so a report shows
+	// both contributions rather than a single unauditable number.
+	AIDraft *InterviewAIDraft `json:"aiDraft,omitempty"`
 }
 
 // InterviewReport is the artifact the interviewer and candidate receive.
@@ -581,6 +600,8 @@ func handleInterviewRoutes(w http.ResponseWriter, r *http.Request) {
 			handleRoundRun(w, r, id, parts[2])
 		case "finish":
 			handleRoundFinish(w, r, id, parts[2])
+		case "ai-rating":
+			handleRoundAIRating(w, r, id, parts[2])
 		default:
 			writeJSONError(w, http.StatusNotFound, "unknown round action")
 		}
@@ -1267,6 +1288,9 @@ func handleInterviewRating(w http.ResponseWriter, r *http.Request, id string) {
 		RoundID    string         `json:"roundId"`
 		Dimensions map[string]int `json:"dimensions"`
 		Notes      string         `json:"notes"`
+		// AIDecision is what the human did with the AI draft: accepted, edited, rejected,
+		// or none when no draft existed. It is recorded so the report can show provenance.
+		AIDecision string `json:"aiDecision"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad request: "+err.Error())
@@ -1294,10 +1318,33 @@ func handleInterviewRating(w http.ResponseWriter, r *http.Request, id string) {
 			return
 		}
 	}
+
+	switch req.AIDecision {
+	case "", "none", "accepted", "edited", "rejected":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "unknown aiDecision: "+req.AIDecision)
+		return
+	}
+	if req.AIDecision != "" && req.AIDecision != "none" {
+		if round.AIDraft == nil {
+			writeJSONError(w, http.StatusBadRequest, "there is no AI draft to decide on")
+			return
+		}
+		// An errored draft has no scores, so there is nothing to accept or reject.
+		if round.AIDraft.Status == "error" || round.AIDraft.Dimensions == nil {
+			writeJSONError(w, http.StatusConflict, "the AI draft failed, so there is nothing to decide on")
+			return
+		}
+	}
+
 	round.Rating = &InterviewRating{
 		Dimensions: req.Dimensions,
 		Notes:      req.Notes,
 		RatedAt:    time.Now().UTC().Format(time.RFC3339),
+		AIDecision: req.AIDecision,
+	}
+	if round.AIDraft != nil && req.AIDecision != "" && req.AIDecision != "none" {
+		round.AIDraft.Status = req.AIDecision
 	}
 	if err := saveSession(s); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -1584,6 +1631,157 @@ func handleAssistantDecision(w http.ResponseWriter, r *http.Request, id, rid str
 	writeJSON(w, http.StatusOK, map[string]interface{}{"decisions": s.AssistantDecisions})
 }
 
+// buildRatingPrompt asks for a strict JSON rating so the reply is machine readable without
+// trusting prose. It never includes private fixtures or expected output.
+func buildRatingPrompt(round *InterviewRound) string {
+	var b strings.Builder
+	b.WriteString("You are a strict, evidence-bound technical interviewer.\n")
+	b.WriteString("Rate only what the artifact shows. Do not reward intent, and do not infer work that is not present.\n\n")
+	fmt.Fprintf(&b, "Round: %s (primitive: %s)\n", round.Title, round.Primitive)
+	if round.Statement != "" {
+		b.WriteString("\nStatement:\n")
+		b.WriteString(round.Statement)
+		b.WriteString("\n")
+	}
+	if len(round.Rubric) > 0 {
+		b.WriteString("\nRubric dimensions: ")
+		b.WriteString(strings.Join(round.Rubric, ", "))
+		b.WriteString("\n")
+	}
+
+	b.WriteString("\nFrozen artifact:\n")
+	if len(round.Draft.Files) > 0 {
+		names := make([]string, 0, len(round.Draft.Files))
+		for name := range round.Draft.Files {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			fmt.Fprintf(&b, "--- %s ---\n%s\n", name, round.Draft.Files[name])
+		}
+	}
+	if round.Draft.Notes != "" {
+		fmt.Fprintf(&b, "--- notes ---\n%s\n", round.Draft.Notes)
+	}
+	for _, name := range sortedKeys(round.Draft.Sections) {
+		fmt.Fprintf(&b, "--- section: %s ---\n%s\n", name, round.Draft.Sections[name])
+	}
+	for _, c := range round.Draft.ReviewComments {
+		fmt.Fprintf(&b, "--- finding on line %d (%s) ---\n%s\n", c.Line, c.Severity, c.Comment)
+	}
+
+	if round.Verdict != nil {
+		fmt.Fprintf(&b, "\nAutomated judge: %s, %d of %d tests passed.\n",
+			round.Verdict.Verdict, round.Verdict.Passed, round.Verdict.Total)
+	}
+
+	b.WriteString("\nRate these two dimensions from 0 to 4, where 0 is absent and 4 exceeds expectations:\n")
+	b.WriteString("- reasoning: problem decomposition, correctness of approach, edge cases considered.\n")
+	b.WriteString("- verification: did the candidate test, justify, or show how they know it works.\n")
+	b.WriteString("\nReply with ONLY a JSON object, no prose and no code fences:\n")
+	b.WriteString(`{"reasoning": <0-4>, "verification": <0-4>, "notes": "<two or three sentences citing specific evidence>"}`)
+	return b.String()
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// parseRatingJSON extracts the rating object from a model reply. Models often wrap JSON in
+// prose or fences, so this takes the outermost braces and clamps every value into range.
+func parseRatingJSON(raw string) (map[string]int, string, error) {
+	start := strings.Index(raw, "{")
+	end := strings.LastIndex(raw, "}")
+	if start < 0 || end <= start {
+		return nil, "", fmt.Errorf("no JSON object in model reply")
+	}
+	var parsed struct {
+		Reasoning    int    `json:"reasoning"`
+		Verification int    `json:"verification"`
+		Notes        string `json:"notes"`
+	}
+	if err := json.Unmarshal([]byte(raw[start:end+1]), &parsed); err != nil {
+		return nil, "", fmt.Errorf("model reply is not valid JSON: %w", err)
+	}
+	clamp := func(v int) int {
+		if v < 0 {
+			return 0
+		}
+		if v > 4 {
+			return 4
+		}
+		return v
+	}
+	return map[string]int{
+		"reasoning":    clamp(parsed.Reasoning),
+		"verification": clamp(parsed.Verification),
+	}, strings.TrimSpace(parsed.Notes), nil
+}
+
+// handleRoundAIRating asks the LLM for a draft rating. The draft is advisory and never
+// counts toward the score. A provider or parse failure is recorded on the draft and still
+// returns 200, so an outage cannot look like a candidate failure.
+func handleRoundAIRating(w http.ResponseWriter, r *http.Request, id, rid string) {
+	interviewMu.Lock()
+	defer interviewMu.Unlock()
+
+	s, err := loadSession(id)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	round := findRound(s, rid)
+	if round == nil {
+		writeJSONError(w, http.StatusNotFound, "round not found")
+		return
+	}
+	persistDeadlineFreezes(s, enforceDeadlines(s))
+
+	if round.Status != roundFrozen {
+		writeJSONError(w, http.StatusConflict, "round must be frozen before an AI draft can be generated")
+		return
+	}
+	// Once a human has accepted the draft, regenerating it would rewrite accepted evidence.
+	if round.AIDraft != nil && round.AIDraft.Status == "accepted" {
+		writeJSONError(w, http.StatusConflict, "the AI draft was already accepted")
+		return
+	}
+
+	draft := &InterviewAIDraft{
+		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		Model:       config.DefaultAIProvider,
+		Status:      "draft",
+	}
+
+	raw, providerErr := assistantComplete(buildRatingPrompt(round))
+	if providerErr != nil {
+		draft.Status = "error"
+		draft.Error = providerErr.Error()
+		draft.Notes = "The assistant is unavailable: " + providerErr.Error()
+	} else if dims, notes, parseErr := parseRatingJSON(raw); parseErr != nil {
+		draft.Status = "error"
+		draft.Error = parseErr.Error()
+		draft.Notes = "Could not read the model rating: " + parseErr.Error()
+	} else {
+		draft.Dimensions = dims
+		draft.Notes = notes
+	}
+
+	round.AIDraft = draft
+	if err := saveSession(s); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	appendEvent(id, "AIRatingDrafted", map[string]interface{}{"roundId": rid, "status": draft.Status})
+	hydrateClock(s)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"session": s, "aiDraft": draft})
+}
+
 func buildReport(s *InterviewSession) *InterviewReport {
 	report := &InterviewReport{
 		SessionID:      s.ID,
@@ -1613,6 +1811,7 @@ func buildReport(s *InterviewSession) *InterviewReport {
 		if round.Rating != nil {
 			row.Notes = round.Rating.Notes
 		}
+		row.AIDraft = round.AIDraft
 		report.Rounds = append(report.Rounds, row)
 
 		if complete {

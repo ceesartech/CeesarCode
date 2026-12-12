@@ -90,6 +90,13 @@ export function recordAssistantDecision(id, rid, payload) {
   )
 }
 
+export function draftAIRating(id, rid) {
+  return postJson(
+    `${BASE_URL}/${encodeURIComponent(id)}/rounds/${encodeURIComponent(rid)}/ai-rating`,
+    {}
+  )
+}
+
 export function getReport(id) {
   return request(`${BASE_URL}/${encodeURIComponent(id)}/report`, { method: 'GET' })
 }

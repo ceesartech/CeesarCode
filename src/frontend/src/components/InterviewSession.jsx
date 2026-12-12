@@ -14,7 +14,8 @@ import {
   getReport,
   publishReport,
   sendAssistantMessage,
-  recordAssistantDecision
+  recordAssistantDecision,
+  draftAIRating
 } from '../interviewApi'
 
 function getTheme(isDarkMode) {
@@ -184,6 +185,8 @@ export default function InterviewSession({ isDarkMode }) {
   const [ratingsByRound, setRatingsByRound] = useState({})
   const [assistantByRound, setAssistantByRound] = useState({})
   const [assistantInput, setAssistantInput] = useState('')
+  // Tracks what the human did with each AI draft: '', 'accepted', 'edited' or 'rejected'.
+  const [aiDecisionByRound, setAiDecisionByRound] = useState({})
   // The code editor is the default; the plain scratchpad stays available as a fallback.
   const [useScratchpad, setUseScratchpad] = useState(false)
 
@@ -545,7 +548,8 @@ export default function InterviewSession({ isDarkMode }) {
           reasoning: clampScore(form.reasoning),
           verification: clampScore(form.verification)
         },
-        notes: form.notes || ''
+        notes: form.notes || '',
+        aiDecision: aiDecisionByRound[round.id] || 'none'
       }
       const data = await submitRating(session.id, payload)
       if (!mountedRef.current) return
@@ -561,6 +565,56 @@ export default function InterviewSession({ isDarkMode }) {
         setBusyAction('')
       }
     }
+  }
+
+  const handleDraftAIRating = async (round) => {
+    if (!session || !round || busyAction) return
+    setBusyAction(`ai-${round.id}`)
+    setErrorMessage('')
+    setStatusMessage('')
+    try {
+      const data = await draftAIRating(session.id, round.id)
+      if (!mountedRef.current) return
+      if (data && data.session) {
+        applySession(data.session, false)
+      }
+      const draft = data && data.aiDraft
+      if (draft && draft.status === 'error') {
+        setErrorMessage(draft.notes || 'The assistant could not produce a rating.')
+      } else {
+        setStatusMessage('AI draft ready. Review it, then accept or edit before saving.')
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to draft an AI rating.')
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction('')
+      }
+    }
+  }
+
+  // Accepting copies the draft into the human form but still requires an explicit save,
+  // so a draft never becomes the final rating without a human action.
+  const handleAcceptAIDraft = (round, draft) => {
+    if (!round || !draft || !draft.dimensions) return
+    setRatingsByRound((prev) => ({
+      ...prev,
+      [round.id]: {
+        ...(prev[round.id] || buildInitialRating(round)),
+        reasoning: clampScore(draft.dimensions.reasoning),
+        verification: clampScore(draft.dimensions.verification),
+        notes: draft.notes || ''
+      }
+    }))
+    setAiDecisionByRound((prev) => ({ ...prev, [round.id]: 'accepted' }))
+    setStatusMessage('AI draft copied into your rating. Edit if needed, then save.')
+  }
+
+  const handleRejectAIDraft = (round) => {
+    if (!round) return
+    setAiDecisionByRound((prev) => ({ ...prev, [round.id]: 'rejected' }))
+    setStatusMessage('AI draft marked rejected. Your own rating will be recorded as the decision.')
   }
 
   const handleLoadReport = async () => {
@@ -614,9 +668,15 @@ export default function InterviewSession({ isDarkMode }) {
     if (status === 'active') {
       bg = isDarkMode ? 'rgba(59, 130, 246, 0.25)' : '#DBEAFE'
       color = theme.primary
-    } else if (status === 'frozen') {
+    } else if (status === 'frozen' || status === 'accepted') {
       bg = isDarkMode ? 'rgba(16, 185, 129, 0.2)' : '#D1FAE5'
       color = theme.success
+    } else if (status === 'error' || status === 'rejected') {
+      bg = isDarkMode ? 'rgba(239, 68, 68, 0.2)' : '#FEE2E2'
+      color = theme.error
+    } else if (status === 'draft' || status === 'edited') {
+      bg = isDarkMode ? 'rgba(251, 191, 36, 0.2)' : '#FEF3C7'
+      color = theme.warning
     }
     return {
       display: 'inline-block',
@@ -1385,6 +1445,97 @@ export default function InterviewSession({ isDarkMode }) {
               )}
             </div>
 
+            {/* AI Rating Draft */}
+            <div style={{
+              padding: '16px',
+              borderRadius: '8px',
+              border: `1px dashed ${theme.border}`,
+              backgroundColor: theme.background,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px'
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                <span style={{ fontSize: '14px', fontWeight: '700' }}>AI Draft Rating</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  {round.aiDraft && (
+                    <span style={badgeStyle(round.aiDraft.status === 'error' ? 'error' : round.aiDraft.status)}>
+                      {round.aiDraft.status}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleDraftAIRating(round)}
+                    disabled={isBusy || (round.aiDraft && round.aiDraft.status === 'accepted')}
+                    style={buttonStyle('secondary', isBusy)}
+                  >
+                    {busyAction === `ai-${round.id}` ? 'Drafting...' : (round.aiDraft ? 'Regenerate draft' : 'Draft with AI')}
+                  </button>
+                </div>
+              </div>
+
+              <div style={{ fontSize: '11px', color: theme.textSecondary }}>
+                Advisory only. It is shown next to your rating and never scores the round on its own.
+              </div>
+
+              {!round.aiDraft && (
+                <div style={{ fontSize: '12px', color: theme.textSecondary }}>
+                  No draft yet. Drafting sends the statement, the frozen artifact and the automated
+                  verdict. Private test fixtures are never sent.
+                </div>
+              )}
+
+              {round.aiDraft && (
+                <>
+                  {round.aiDraft.dimensions && (
+                    <div style={{ display: 'flex', gap: '16px', fontSize: '13px' }}>
+                      <span>Reasoning: <strong>{round.aiDraft.dimensions.reasoning ?? '-'}</strong></span>
+                      <span>Verification: <strong>{round.aiDraft.dimensions.verification ?? '-'}</strong></span>
+                      {round.aiDraft.model && (
+                        <span style={{ color: theme.textSecondary }}>model: {round.aiDraft.model}</span>
+                      )}
+                    </div>
+                  )}
+                  <div style={{
+                    padding: '10px',
+                    borderRadius: '6px',
+                    border: `1px solid ${round.aiDraft.status === 'error' ? theme.error : theme.border}`,
+                    backgroundColor: theme.surface,
+                    fontSize: '13px',
+                    whiteSpace: 'pre-wrap',
+                    lineHeight: '1.5'
+                  }}>
+                    {round.aiDraft.notes || '(no notes)'}
+                  </div>
+                  {round.aiDraft.dimensions && round.aiDraft.status !== 'accepted' && (
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => handleAcceptAIDraft(round, round.aiDraft)}
+                        disabled={isBusy}
+                        style={buttonStyle('primary', isBusy)}
+                      >
+                        Copy into my rating
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRejectAIDraft(round)}
+                        disabled={isBusy}
+                        style={buttonStyle('secondary', isBusy)}
+                      >
+                        Reject draft
+                      </button>
+                    </div>
+                  )}
+                  {aiDecisionByRound[round.id] && (
+                    <div style={{ fontSize: '11px', color: theme.textSecondary }}>
+                      Your decision on this draft: <strong>{aiDecisionByRound[round.id]}</strong> (saved with the rating below)
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
             {/* Interviewer Rating Form */}
             <div style={{
               padding: '16px',
@@ -1583,6 +1734,39 @@ export default function InterviewSession({ isDarkMode }) {
             </tbody>
           </table>
         </div>
+
+        {/* Both contributions, side by side. The human rating is what scores the round. */}
+        {Array.isArray(report.rounds) && report.rounds.some((r) => r.aiDraft) && (
+          <div style={{
+            padding: '12px',
+            borderRadius: '6px',
+            border: `1px solid ${theme.border}`,
+            backgroundColor: theme.background
+          }}>
+            <div style={{ fontSize: '13px', fontWeight: '700', marginBottom: '8px' }}>
+              AI Draft vs Human Rating
+            </div>
+            {report.rounds.filter((r) => r.aiDraft).map((r) => (
+              <div key={`aid-${r.id}`} style={{ marginBottom: '10px', fontSize: '12px' }}>
+                <div style={{ fontWeight: '600', marginBottom: '2px' }}>{r.title}</div>
+                <div style={{ color: theme.textSecondary }}>
+                  AI: reasoning {r.aiDraft.dimensions ? r.aiDraft.dimensions.reasoning : '-'},
+                  {' '}verification {r.aiDraft.dimensions ? r.aiDraft.dimensions.verification : '-'},
+                  {' '}status {r.aiDraft.status}
+                </div>
+                {r.aiDraft.notes && (
+                  <div style={{ color: theme.textSecondary, fontStyle: 'italic', marginTop: '2px' }}>
+                    {r.aiDraft.notes}
+                  </div>
+                )}
+                <div style={{ color: theme.text, marginTop: '2px' }}>
+                  Human: reasoning {r.reasoning.toFixed(2)}, verification {r.verification.toFixed(2)}
+                  {r.notes ? ` - ${r.notes}` : ''}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         {priorities.length > 0 && (
           <div style={{
