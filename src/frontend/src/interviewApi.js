@@ -90,9 +90,9 @@ export function recordAssistantDecision(id, rid, payload) {
   )
 }
 
-export function draftAIRating(id, rid) {
+export function generateLLMReview(id, rid) {
   return postJson(
-    `${BASE_URL}/${encodeURIComponent(id)}/rounds/${encodeURIComponent(rid)}/ai-rating`,
+    `${BASE_URL}/${encodeURIComponent(id)}/rounds/${encodeURIComponent(rid)}/llm-review`,
     {}
   )
 }

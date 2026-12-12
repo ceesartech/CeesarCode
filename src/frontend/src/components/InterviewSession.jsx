@@ -15,7 +15,7 @@ import {
   publishReport,
   sendAssistantMessage,
   recordAssistantDecision,
-  draftAIRating
+  generateLLMReview
 } from '../interviewApi'
 
 function getTheme(isDarkMode) {
@@ -186,7 +186,6 @@ export default function InterviewSession({ isDarkMode }) {
   const [assistantByRound, setAssistantByRound] = useState({})
   const [assistantInput, setAssistantInput] = useState('')
   // Tracks what the human did with each AI draft: '', 'accepted', 'edited' or 'rejected'.
-  const [aiDecisionByRound, setAiDecisionByRound] = useState({})
   // The code editor is the default; the plain scratchpad stays available as a fallback.
   const [useScratchpad, setUseScratchpad] = useState(false)
 
@@ -549,7 +548,6 @@ export default function InterviewSession({ isDarkMode }) {
           verification: clampScore(form.verification)
         },
         notes: form.notes || '',
-        aiDecision: aiDecisionByRound[round.id] || 'none'
       }
       const data = await submitRating(session.id, payload)
       if (!mountedRef.current) return
@@ -567,54 +565,31 @@ export default function InterviewSession({ isDarkMode }) {
     }
   }
 
-  const handleDraftAIRating = async (round) => {
+  const handleLLMReview = async (round) => {
     if (!session || !round || busyAction) return
-    setBusyAction(`ai-${round.id}`)
+    setBusyAction(`llm-${round.id}`)
     setErrorMessage('')
     setStatusMessage('')
     try {
-      const data = await draftAIRating(session.id, round.id)
+      const data = await generateLLMReview(session.id, round.id)
       if (!mountedRef.current) return
       if (data && data.session) {
         applySession(data.session, false)
       }
-      const draft = data && data.aiDraft
-      if (draft && draft.status === 'error') {
-        setErrorMessage(draft.notes || 'The assistant could not produce a rating.')
+      const review = data && data.llmReview
+      if (review && review.status === 'error') {
+        setErrorMessage(review.notes || 'The LLM review is unavailable.')
       } else {
-        setStatusMessage('AI draft ready. Review it, then accept or edit before saving.')
+        setStatusMessage('LLM review generated. It scores the round until a human review exists.')
       }
     } catch (err) {
       if (!mountedRef.current) return
-      setErrorMessage(err.message || 'Failed to draft an AI rating.')
+      setErrorMessage(err.message || 'Failed to generate the LLM review.')
     } finally {
       if (mountedRef.current) {
         setBusyAction('')
       }
     }
-  }
-
-  // Accepting copies the draft into the human form but still requires an explicit save,
-  // so a draft never becomes the final rating without a human action.
-  const handleAcceptAIDraft = (round, draft) => {
-    if (!round || !draft || !draft.dimensions) return
-    setRatingsByRound((prev) => ({
-      ...prev,
-      [round.id]: {
-        ...(prev[round.id] || buildInitialRating(round)),
-        reasoning: clampScore(draft.dimensions.reasoning),
-        verification: clampScore(draft.dimensions.verification),
-        notes: draft.notes || ''
-      }
-    }))
-    setAiDecisionByRound((prev) => ({ ...prev, [round.id]: 'accepted' }))
-    setStatusMessage('AI draft copied into your rating. Edit if needed, then save.')
-  }
-
-  const handleRejectAIDraft = (round) => {
-    if (!round) return
-    setAiDecisionByRound((prev) => ({ ...prev, [round.id]: 'rejected' }))
-    setStatusMessage('AI draft marked rejected. Your own rating will be recorded as the decision.')
   }
 
   const handleLoadReport = async () => {
@@ -1445,91 +1420,74 @@ export default function InterviewSession({ isDarkMode }) {
               )}
             </div>
 
-            {/* AI Rating Draft */}
+            {/* LLM Interviewer Review: a first-class review, not a draft. */}
             <div style={{
               padding: '16px',
               borderRadius: '8px',
-              border: `1px dashed ${theme.border}`,
+              border: `1px solid ${theme.border}`,
               backgroundColor: theme.background,
               display: 'flex',
               flexDirection: 'column',
               gap: '10px'
             }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                <span style={{ fontSize: '14px', fontWeight: '700' }}>AI Draft Rating</span>
+                <span style={{ fontSize: '14px', fontWeight: '700' }}>LLM Interviewer Review</span>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  {round.aiDraft && (
-                    <span style={badgeStyle(round.aiDraft.status === 'error' ? 'error' : round.aiDraft.status)}>
-                      {round.aiDraft.status}
+                  {round.llmReview && (
+                    <span style={badgeStyle(round.llmReview.status === 'error' ? 'error' : 'frozen')}>
+                      {round.llmReview.status}
                     </span>
                   )}
                   <button
                     type="button"
-                    onClick={() => handleDraftAIRating(round)}
-                    disabled={isBusy || (round.aiDraft && round.aiDraft.status === 'accepted')}
+                    onClick={() => handleLLMReview(round)}
+                    disabled={isBusy}
                     style={buttonStyle('secondary', isBusy)}
                   >
-                    {busyAction === `ai-${round.id}` ? 'Drafting...' : (round.aiDraft ? 'Regenerate draft' : 'Draft with AI')}
+                    {busyAction === `llm-${round.id}` ? 'Reviewing...' : (round.llmReview ? 'Regenerate review' : 'Generate review')}
                   </button>
                 </div>
               </div>
 
               <div style={{ fontSize: '11px', color: theme.textSecondary }}>
-                Advisory only. It is shown next to your rating and never scores the round on its own.
+                The LLM scores this round when no human has reviewed it yet. A human review below takes precedence.
               </div>
 
-              {!round.aiDraft && (
+              {!round.llmReview && (
                 <div style={{ fontSize: '12px', color: theme.textSecondary }}>
-                  No draft yet. Drafting sends the statement, the frozen artifact and the automated
-                  verdict. Private test fixtures are never sent.
+                  No LLM review yet. Generating one sends the statement, the frozen artifact and the
+                  automated verdict. Private test fixtures are never sent.
                 </div>
               )}
 
-              {round.aiDraft && (
+              {round.llmReview && (
                 <>
-                  {round.aiDraft.dimensions && (
-                    <div style={{ display: 'flex', gap: '16px', fontSize: '13px' }}>
-                      <span>Reasoning: <strong>{round.aiDraft.dimensions.reasoning ?? '-'}</strong></span>
-                      <span>Verification: <strong>{round.aiDraft.dimensions.verification ?? '-'}</strong></span>
-                      {round.aiDraft.model && (
-                        <span style={{ color: theme.textSecondary }}>model: {round.aiDraft.model}</span>
+                  {round.llmReview.dimensions && (
+                    <div style={{ display: 'flex', gap: '16px', fontSize: '13px', flexWrap: 'wrap' }}>
+                      <span>Outcome: <strong>{round.llmReview.dimensions.outcome ?? '-'}</strong></span>
+                      <span>Reasoning: <strong>{round.llmReview.dimensions.reasoning ?? '-'}</strong></span>
+                      <span>Verification: <strong>{round.llmReview.dimensions.verification ?? '-'}</strong></span>
+                      {(round.llmReview.provider || round.llmReview.model) && (
+                        <span style={{ color: theme.textSecondary }}>
+                          {round.llmReview.provider}{round.llmReview.model ? `/${round.llmReview.model}` : ''}
+                        </span>
                       )}
                     </div>
                   )}
                   <div style={{
                     padding: '10px',
                     borderRadius: '6px',
-                    border: `1px solid ${round.aiDraft.status === 'error' ? theme.error : theme.border}`,
+                    border: `1px solid ${round.llmReview.status === 'error' ? theme.error : theme.border}`,
                     backgroundColor: theme.surface,
                     fontSize: '13px',
                     whiteSpace: 'pre-wrap',
                     lineHeight: '1.5'
                   }}>
-                    {round.aiDraft.notes || '(no notes)'}
+                    {round.llmReview.notes || '(no notes)'}
                   </div>
-                  {round.aiDraft.dimensions && round.aiDraft.status !== 'accepted' && (
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        onClick={() => handleAcceptAIDraft(round, round.aiDraft)}
-                        disabled={isBusy}
-                        style={buttonStyle('primary', isBusy)}
-                      >
-                        Copy into my rating
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleRejectAIDraft(round)}
-                        disabled={isBusy}
-                        style={buttonStyle('secondary', isBusy)}
-                      >
-                        Reject draft
-                      </button>
-                    </div>
-                  )}
-                  {aiDecisionByRound[round.id] && (
+                  {round.llmReview.generatedAt && (
                     <div style={{ fontSize: '11px', color: theme.textSecondary }}>
-                      Your decision on this draft: <strong>{aiDecisionByRound[round.id]}</strong> (saved with the rating below)
+                      Generated at {round.llmReview.generatedAt}
                     </div>
                   )}
                 </>
@@ -1736,7 +1694,7 @@ export default function InterviewSession({ isDarkMode }) {
         </div>
 
         {/* Both contributions, side by side. The human rating is what scores the round. */}
-        {Array.isArray(report.rounds) && report.rounds.some((r) => r.aiDraft) && (
+        {Array.isArray(report.rounds) && report.rounds.some((r) => r.llmReview) && (
           <div style={{
             padding: '12px',
             borderRadius: '6px',
@@ -1744,19 +1702,19 @@ export default function InterviewSession({ isDarkMode }) {
             backgroundColor: theme.background
           }}>
             <div style={{ fontSize: '13px', fontWeight: '700', marginBottom: '8px' }}>
-              AI Draft vs Human Rating
+              LLM Review vs Human Review
             </div>
-            {report.rounds.filter((r) => r.aiDraft).map((r) => (
+            {report.rounds.filter((r) => r.llmReview).map((r) => (
               <div key={`aid-${r.id}`} style={{ marginBottom: '10px', fontSize: '12px' }}>
                 <div style={{ fontWeight: '600', marginBottom: '2px' }}>{r.title}</div>
                 <div style={{ color: theme.textSecondary }}>
-                  AI: reasoning {r.aiDraft.dimensions ? r.aiDraft.dimensions.reasoning : '-'},
-                  {' '}verification {r.aiDraft.dimensions ? r.aiDraft.dimensions.verification : '-'},
-                  {' '}status {r.aiDraft.status}
+                  LLM: reasoning {r.llmReview.dimensions ? r.llmReview.dimensions.reasoning : '-'},
+                  {' '}verification {r.llmReview.dimensions ? r.llmReview.dimensions.verification : '-'},
+                  {' '}status {r.llmReview.status}
                 </div>
-                {r.aiDraft.notes && (
+                {r.llmReview.notes && (
                   <div style={{ color: theme.textSecondary, fontStyle: 'italic', marginTop: '2px' }}>
-                    {r.aiDraft.notes}
+                    {r.llmReview.notes}
                   </div>
                 )}
                 <div style={{ color: theme.text, marginTop: '2px' }}>
