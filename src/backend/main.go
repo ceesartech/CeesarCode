@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"time"
 
@@ -28,8 +27,11 @@ var AppEnv = "dev"
 
 // Config holds application configuration
 type Config struct {
-	AppEnv                  string
-	Port                    string
+	AppEnv string
+	Port   string
+	// Bind is the interface the HTTP server listens on. It defaults to loopback so a
+	// clone-and-run instance is never reachable from the network by accident.
+	Bind                    string
 	FrontendOrigin          string
 	ExecutorMode            string
 	LogLevel                string
@@ -50,6 +52,7 @@ func initConfig() {
 	config = Config{
 		AppEnv:                  getEnvOrDefault("APP_ENV", AppEnv),
 		Port:                    getEnvOrDefault("PORT", "8080"),
+		Bind:                    getEnvOrDefault("CQ_BIND", "127.0.0.1"),
 		FrontendOrigin:          getEnvOrDefault("FRONTEND_ORIGIN", "http://localhost:5173"),
 		ExecutorMode:            getEnvOrDefault("EXECUTOR_MODE", "stub"),
 		LogLevel:                getEnvOrDefault("LOG_LEVEL", "info"),
@@ -62,8 +65,12 @@ func initConfig() {
 		MaxMemoryMB:             getEnvIntOrDefault("MAX_MEMORY_MB", 512),
 	}
 
+	// Container layout is set by the image; these defaults keep native runs working.
+	dataDir = getEnv("CQ_DATA_DIR", "./data/problems")
+	distDir = getEnv("CQ_WEB_DIR", "./")
+
 	log.Printf("CeesarCode starting in %s environment", config.AppEnv)
-	log.Printf("Config: Port=%s, ExecutorMode=%s, LogLevel=%s", config.Port, config.ExecutorMode, config.LogLevel)
+	log.Printf("Config: Bind=%s Port=%s ExecutorMode=%s LogLevel=%s", config.Bind, config.Port, config.ExecutorMode, config.LogLevel)
 }
 
 func getEnvOrDefault(key, defaultValue string) string {
@@ -167,10 +174,90 @@ type SubmitReq struct {
 	PartNumber          int `json:"PartNumber,omitempty"` // 0 for single-part or part 1, 1+ for additional parts
 }
 type ExecJob struct {
-	SubmissionID  string `json:"submission_id"`
-	ProblemBundle string `json:"problem_bundle"`
-	SubmissionDir string `json:"submission_dir"`
-	Language      string `json:"language"`
+	SubmissionID   string `json:"submission_id"`
+	ProblemBundle  string `json:"problem_bundle"`
+	SubmissionDir  string `json:"submission_dir"`
+	Language       string `json:"language"`
+	Mode           string `json:"mode"` // "judge" or "run"
+	Stdin          string `json:"stdin,omitempty"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+	MemoryMB       int    `json:"memory_mb"`
+}
+
+// safeJoin joins base with untrusted segments and refuses any result that escapes base.
+// Every path built from a request value goes through here.
+func safeJoin(base string, segments ...string) (string, error) {
+	joined := filepath.Join(append([]string{base}, segments...)...)
+	cleanBase := filepath.Clean(base)
+	rel, err := filepath.Rel(cleanBase, joined)
+	if err != nil {
+		return "", fmt.Errorf("path %q is not under %q", joined, base)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q escapes %q", joined, base)
+	}
+	return joined, nil
+}
+
+// runtimeDir is the directory shared with the sandbox volume. In Docker it is the
+// CQ_RUNTIME_DIR mount point; natively it falls back to a temp directory.
+func runtimeDir() string {
+	if d := getEnv("CQ_RUNTIME_DIR", ""); d != "" {
+		return d
+	}
+	return filepath.Join(os.TempDir(), "ceesarcode-runtime")
+}
+
+// callExecutor runs one job through the sandboxed executor binary and returns its raw JSON.
+func callExecutor(job ExecJob) ([]byte, error) {
+	jb, err := json.Marshal(job)
+	if err != nil {
+		return nil, fmt.Errorf("marshal job: %w", err)
+	}
+
+	exe := getEnv("CQ_EXECUTOR", "")
+	if exe == "" {
+		for _, candidate := range []string{"./release/executor", "./bin/executor", "../../src/executor/target/release/executor"} {
+			if _, statErr := os.Stat(candidate); statErr == nil {
+				exe = candidate
+				break
+			}
+		}
+	}
+	if exe == "" {
+		return nil, fmt.Errorf("executor binary not found; set CQ_EXECUTOR")
+	}
+
+	// The executor kills its own container on timeout. This outer deadline is a backstop
+	// so a wedged docker client cannot hold the HTTP handler open forever.
+	timeout := job.TimeoutSeconds
+	if timeout <= 0 {
+		timeout = 10
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second+30*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, exe)
+	cmd.Stdin = bytes.NewReader(jb)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("executor failed: %w (stderr: %s)", err, truncateText(strings.TrimSpace(stderr.String()), 300))
+	}
+
+	out := bytes.TrimSpace(stdout.Bytes())
+	if len(out) == 0 || out[0] != '{' {
+		return nil, fmt.Errorf("invalid executor output: %s", truncateText(string(out), 200))
+	}
+	return out, nil
+}
+
+// writeJSONError sends a JSON error body so the frontend's fetch handlers can parse it.
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
 type AgentRequest struct {
@@ -236,7 +323,7 @@ func main() {
 
 	mux.Handle("/", http.FileServer(http.Dir(distDir)))
 
-	addr := ":" + config.Port
+	addr := config.Bind + ":" + config.Port
 	log.Printf("CeesarCode server starting on %s (env: %s)", addr, config.AppEnv)
 	log.Fatal(http.ListenAndServe(addr, mux))
 }
@@ -352,7 +439,11 @@ func updateDrawing(w http.ResponseWriter, r *http.Request, problemID string) {
 	}
 
 	// Read existing problem
-	problemPath := filepath.Join(dataDir, problemID, "problem.json")
+	problemPath, err := safeJoin(dataDir, problemID, "problem.json")
+	if err != nil {
+		http.Error(w, "Invalid problem id", http.StatusBadRequest)
+		return
+	}
 	data, err := os.ReadFile(problemPath)
 	if err != nil {
 		http.Error(w, "Problem not found", http.StatusNotFound)
@@ -385,12 +476,15 @@ func updateDrawing(w http.ResponseWriter, r *http.Request, problemID string) {
 }
 
 func deleteProblem(w http.ResponseWriter, r *http.Request, problemID string) {
-	// URL decode the problem ID to handle spaces and special characters
-	if decoded, err := url.QueryUnescape(problemID); err == nil {
-		problemID = decoded
+	// problemID arrives already URL-decoded in r.URL.Path. Re-decoding it here would turn a
+	// double-encoded %252e%252e%252f into "../" and let RemoveAll escape dataDir.
+	problemPath, err := safeJoin(dataDir, problemID)
+	if err != nil {
+		log.Printf("Rejected problem delete for %q: %v", problemID, err)
+		http.Error(w, "Invalid problem id", http.StatusBadRequest)
+		return
 	}
 	log.Printf("Attempting to delete problem: %s", problemID)
-	problemPath := filepath.Join(dataDir, problemID)
 	log.Printf("Problem path: %s", problemPath)
 
 	// Check if problem exists
@@ -446,10 +540,8 @@ func listProblems(w http.ResponseWriter, r *http.Request) {
 }
 func getProblem(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/api/problem/")
-	// URL decode the problem ID to handle spaces and special characters
-	if decoded, err := url.QueryUnescape(id); err == nil {
-		id = decoded
-	}
+	// id arrives already URL-decoded in r.URL.Path; a second decode would let a
+	// double-encoded path segment become a real "../" here.
 	p := loadProblem(id)
 	if p.ID == "" {
 		http.Error(w, "not found", 404)
@@ -458,7 +550,10 @@ func getProblem(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(p)
 }
 func loadProblem(id string) Problem {
-	manifestPath := filepath.Join(dataDir, id, "manifest.json")
+	manifestPath, err := safeJoin(dataDir, id, "manifest.json")
+	if err != nil {
+		return Problem{}
+	}
 	b, err := os.ReadFile(manifestPath)
 	if err != nil {
 		// Only log if it's not a missing file (which is expected for some directories)
@@ -475,97 +570,79 @@ func loadProblem(id string) Problem {
 	return p
 }
 func submit(w http.ResponseWriter, r *http.Request) {
-	log.Printf("Submit called with method: %s", r.Method)
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", 405)
 		return
 	}
 	var req SubmitReq
-	err := json.NewDecoder(r.Body).Decode(&req)
-	if err != nil {
-		log.Printf("JSON decode error: %v", err)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Bad request", 400)
 		return
 	}
-	log.Printf("Decoded request: %+v", req)
 
-	// Determine test case directory based on part number
-	pdir := filepath.Join(dataDir, req.ProblemID, "v1")
+	// Part directory for multi-part questions, falling back to the v1 bundle.
+	partSegs := []string{req.ProblemID, "v1"}
 	if req.PartNumber > 0 {
-		// For multi-part questions, use part-specific directory (part1, part2, etc.)
-		pdir = filepath.Join(dataDir, req.ProblemID, "v1", fmt.Sprintf("part%d", req.PartNumber+1))
+		partSegs = append(partSegs, fmt.Sprintf("part%d", req.PartNumber+1))
 	}
-
-	if _, err := os.Stat(pdir); err != nil {
-		// If part-specific directory doesn't exist, fall back to public directory
-		pdir = filepath.Join(dataDir, req.ProblemID, "v1")
-		if _, err := os.Stat(pdir); err != nil {
+	pdir, err := safeJoin(dataDir, partSegs...)
+	if err != nil {
+		http.Error(w, "invalid problem id", 400)
+		return
+	}
+	if _, statErr := os.Stat(pdir); statErr != nil {
+		pdir, err = safeJoin(dataDir, req.ProblemID, "v1")
+		if err != nil {
+			http.Error(w, "invalid problem id", 400)
+			return
+		}
+		if _, statErr := os.Stat(pdir); statErr != nil {
 			http.Error(w, "problem not found", 404)
 			return
 		}
 	}
-	subID := uuid.NewString()
-	sdir := filepath.Join(os.TempDir(), "ceesarcode-submissions", subID)
-	os.MkdirAll(sdir, 0o755)
-	for name, content := range req.Files {
-		os.WriteFile(filepath.Join(sdir, filepath.Base(name)), []byte(content), 0o644)
-	}
-	if len(req.Files) == 0 {
-		os.WriteFile(filepath.Join(sdir, "code.txt"), []byte(""), 0o644)
-	}
-	log.Printf("subID: %s", subID)
-	log.Printf("pdir: %s", pdir)
-	log.Printf("abs(pdir): %s", abs(pdir))
-	log.Printf("sdir: %s", sdir)
-	log.Printf("abs(sdir): %s", abs(sdir))
-	log.Printf("language: %s", req.Language)
-	job := ExecJob{SubmissionID: subID, ProblemBundle: abs(pdir), SubmissionDir: abs(sdir), Language: req.Language}
-	log.Printf("job struct: %+v", job)
 
-	// Check if submission directory exists and contains files
-	if entries, err := os.ReadDir(sdir); err == nil {
-		log.Printf("Files in submission directory %s:", sdir)
-		for _, entry := range entries {
-			log.Printf("  %s", entry.Name())
-		}
-	} else {
-		log.Printf("Could not read submission directory %s: %v", sdir, err)
-	}
-	jb, err := json.Marshal(job)
+	subID := uuid.NewString()
+	sdir, err := safeJoin(runtimeDir(), subID)
 	if err != nil {
-		log.Printf("JSON marshal error: %v", err)
-		http.Error(w, "Internal server error", 500)
+		http.Error(w, "invalid submission", 400)
 		return
 	}
-	log.Printf("JSON bytes length: %d", len(jb))
-	log.Printf("Sending job to executor: %s", string(jb))
-	exe := "./release/executor"
-	if _, err := os.Stat(exe); err != nil {
-		exe = "../../src/executor/target/release/executor"
-		if _, err := os.Stat(exe); err != nil {
-			exe = "../../src/executor/target/debug/executor"
+	if err := os.MkdirAll(sdir, 0o755); err != nil {
+		log.Printf("submit: cannot create submission dir: %v", err)
+		http.Error(w, "internal error", 500)
+		return
+	}
+	defer os.RemoveAll(sdir)
+
+	for name, content := range req.Files {
+		if err := os.WriteFile(filepath.Join(sdir, filepath.Base(name)), []byte(content), 0o644); err != nil {
+			log.Printf("submit: cannot write submission file: %v", err)
+			http.Error(w, "failed to write submission", 500)
+			return
 		}
 	}
-	cmd := exec.Command(exe)
-	cmd.Stdin = strings.NewReader(string(jb))
-	cmd.Env = append(os.Environ(), "EXECUTOR_MODE="+getEnv("EXECUTOR_MODE", "docker"))
-	out, err := cmd.Output()
+	if len(req.Files) == 0 {
+		os.WriteFile(filepath.Join(sdir, "code.txt"), nil, 0o644)
+	}
+
+	out, err := callExecutor(ExecJob{
+		SubmissionID:   subID,
+		ProblemBundle:  abs(pdir),
+		SubmissionDir:  abs(sdir),
+		Language:       req.Language,
+		Mode:           "judge",
+		TimeoutSeconds: config.ExecutionTimeoutSeconds,
+		MemoryMB:       config.MaxMemoryMB,
+	})
 	if err != nil {
-		log.Printf("Executor error: %v", err)
+		log.Printf("submit: executor error: %v", err)
 		http.Error(w, "Execution failed", 500)
 		return
 	}
 
-	// Validate that the output is valid JSON
-	outputStr := strings.TrimSpace(string(out))
-	if !strings.HasPrefix(outputStr, "{") || !strings.HasSuffix(outputStr, "}") {
-		log.Printf("Invalid executor output: %s", outputStr)
-		http.Error(w, "Invalid executor response", 500)
-		return
-	}
-
 	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(outputStr))
+	w.Write(out)
 }
 
 func runCode(w http.ResponseWriter, r *http.Request) {
@@ -573,468 +650,74 @@ func runCode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST only", 405)
 		return
 	}
-
 	var req struct {
 		Language string            `json:"language"`
 		Files    map[string]string `json:"files"`
 		Input    string            `json:"input,omitempty"`
 	}
-	err := json.NewDecoder(r.Body).Decode(&req)
-	if err != nil {
-		log.Printf("JSON decode error: %v", err)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(400)
-		json.NewEncoder(w).Encode(map[string]string{"error": "Bad request: " + err.Error()})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, 400, "Bad request: "+err.Error())
 		return
 	}
-
-	log.Printf("runCode request: language=%s, files=%v", req.Language, req.Files)
-
-	// Create temporary directory for code execution
-	subID := uuid.NewString()
-	sdir := filepath.Join(os.TempDir(), "ceesarcode-run", subID)
-	os.MkdirAll(sdir, 0755)
-	defer os.RemoveAll(sdir) // Clean up after execution
-
-	// Write code files
-	var mainFile string
-	for name, content := range req.Files {
-		filePath := filepath.Join(sdir, filepath.Base(name))
-		os.WriteFile(filePath, []byte(content), 0644)
-		if mainFile == "" {
-			mainFile = filePath
-		}
-	}
-
 	if len(req.Files) == 0 {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(400)
-		json.NewEncoder(w).Encode(map[string]string{"error": "No files provided"})
+		writeJSONError(w, 400, "No files provided")
 		return
 	}
 
-	// Execute code based on language
-	var stdout, stderr string
-	var execErr error
+	subID := uuid.NewString()
+	sdir, err := safeJoin(runtimeDir(), subID)
+	if err != nil {
+		writeJSONError(w, 400, err.Error())
+		return
+	}
+	if err := os.MkdirAll(sdir, 0o755); err != nil {
+		log.Printf("runCode: cannot create submission dir: %v", err)
+		writeJSONError(w, 500, "internal error")
+		return
+	}
+	defer os.RemoveAll(sdir)
 
-	switch req.Language {
-	case "python":
-		stdout, stderr, execErr = runPythonCode(sdir, req.Input)
-	case "javascript":
-		stdout, stderr, execErr = runJavaScriptCode(sdir, req.Input)
-	case "typescript":
-		stdout, stderr, execErr = runTypeScriptCode(sdir, req.Input)
-	case "java":
-		stdout, stderr, execErr = runJavaCode(sdir, req.Input)
-	case "cpp":
-		stdout, stderr, execErr = runCppCode(sdir, req.Input)
-	case "c":
-		stdout, stderr, execErr = runCCode(sdir, req.Input)
-	case "go":
-		stdout, stderr, execErr = runGoCode(sdir, req.Input)
-	case "rust":
-		stdout, stderr, execErr = runRustCode(sdir, req.Input)
-	case "swift":
-		stdout, stderr, execErr = runSwiftCode(sdir, req.Input)
-	case "ruby":
-		stdout, stderr, execErr = runRubyCode(sdir, req.Input)
-	case "bash", "sh":
-		stdout, stderr, execErr = runBashCode(sdir, req.Input)
-	case "sql":
-		stdout, stderr, execErr = runSqlCode(sdir, req.Input)
-	default:
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(400)
-		json.NewEncoder(w).Encode(map[string]string{"error": "Unsupported language: " + req.Language})
+	for name, content := range req.Files {
+		if err := os.WriteFile(filepath.Join(sdir, filepath.Base(name)), []byte(content), 0o644); err != nil {
+			log.Printf("runCode: cannot write submission file: %v", err)
+			writeJSONError(w, 500, "failed to write submission")
+			return
+		}
+	}
+
+	out, err := callExecutor(ExecJob{
+		SubmissionID:   subID,
+		SubmissionDir:  abs(sdir),
+		Language:       req.Language,
+		Mode:           "run",
+		Stdin:          req.Input,
+		TimeoutSeconds: config.ExecutionTimeoutSeconds,
+		MemoryMB:       config.MaxMemoryMB,
+	})
+	if err != nil {
+		log.Printf("runCode: executor error: %v", err)
+		writeJSONError(w, 500, err.Error())
 		return
 	}
 
-	// Prepare response - always show stdout in result, stderr in error
-	// Log what we're returning
-	log.Printf("Execution result - stdout length: %d, stderr length: %d, execErr: %v", len(stdout), len(stderr), execErr != nil)
-	if execErr != nil {
-		log.Printf("Execution error: %v", execErr)
+	var res struct {
+		Verdict  string `json:"verdict"`
+		Stdout   string `json:"stdout"`
+		Stderr   string `json:"stderr"`
+		ExitCode int    `json:"exit_code"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		writeJSONError(w, 500, "invalid executor response")
+		return
 	}
 
-	result := map[string]interface{}{
-		"result": stdout,
-		"error":  "",
+	// The editor consumes {result, error}.
+	payload := map[string]string{"result": res.Stdout, "error": res.Stderr}
+	if res.Verdict == "Time Limit Exceeded" && res.Stderr == "" {
+		payload["error"] = "Time limit exceeded"
 	}
-
-	// If there's stderr, add it to error field
-	if stderr != "" {
-		result["error"] = stderr
-	}
-
-	// If there's an execution error but no stderr, use the error message
-	if execErr != nil && stderr == "" {
-		result["error"] = execErr.Error()
-	}
-
-	// If there's both stderr and execErr, combine them
-	if execErr != nil && stderr != "" {
-		result["error"] = stderr + "\n" + execErr.Error()
-	}
-
-	log.Printf("Returning result: result='%s', error='%s'", result["result"], result["error"])
-
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(result)
-}
-
-func runPythonCode(dir, input string) (stdout, stderr string, err error) {
-	log.Printf("runPythonCode: dir=%s, input length=%d", dir, len(input))
-
-	// List all files in directory for debugging
-	if entries, e := os.ReadDir(dir); e == nil {
-		log.Printf("Files in directory %s:", dir)
-		for _, entry := range entries {
-			log.Printf("  - %s (isDir: %v)", entry.Name(), entry.IsDir())
-		}
-	}
-
-	mainPy := filepath.Join(dir, "Main.py")
-	if _, e := os.Stat(mainPy); e != nil {
-		log.Printf("Main.py not found, searching for .py files")
-		// Try other common names
-		files, _ := filepath.Glob(filepath.Join(dir, "*.py"))
-		if len(files) > 0 {
-			mainPy = files[0]
-			log.Printf("Found Python file: %s", mainPy)
-		} else {
-			log.Printf("No Python files found in %s", dir)
-			return "", "", fmt.Errorf("Python file not found in %s", dir)
-		}
-	} else {
-		log.Printf("Using Python file: %s", mainPy)
-	}
-
-	// Find the correct Python command for this platform
-	pythonCmd := findPythonCommand()
-	// Handle py -3 on Windows (needs to be split)
-	var cmd *exec.Cmd
-	if strings.HasPrefix(pythonCmd, "py ") {
-		// Split "py -3" into ["py", "-3", mainPy]
-		parts := strings.Fields(pythonCmd)
-		cmd = exec.Command(parts[0], append(parts[1:], mainPy)...)
-	} else {
-		cmd = exec.Command(pythonCmd, mainPy)
-	}
-	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(input)
-
-	log.Printf("Executing: %s %s (in dir: %s)", pythonCmd, mainPy, dir)
-
-	// Use CombinedOutput to capture both stdout and stderr
-	// For Python, stdout and stderr are combined, but we'll treat it as stdout
-	// unless there's an actual error
-	out, execErr := cmd.CombinedOutput()
-	outputStr := string(out)
-
-	log.Printf("Python execution completed - output length: %d, error: %v", len(outputStr), execErr != nil)
-	if execErr != nil {
-		log.Printf("Python execution error: %v", execErr)
-	}
-	if len(outputStr) > 0 {
-		previewLen := 100
-		if len(outputStr) < previewLen {
-			previewLen = len(outputStr)
-		}
-		log.Printf("Python output (first %d chars): %s", previewLen, outputStr[:previewLen])
-	}
-
-	// If execution succeeded, all output goes to stdout
-	if execErr == nil {
-		return outputStr, "", nil
-	}
-
-	// If execution failed, check if there's any output before the error
-	// Python errors typically go to stderr, but print() goes to stdout
-	// CombinedOutput mixes them, so we'll put it all in stdout if there's content
-	if len(outputStr) > 0 {
-		// If there's output, show it in stdout and error in stderr
-		return outputStr, execErr.Error(), execErr
-	}
-
-	// No output, just error
-	return "", execErr.Error(), execErr
-}
-
-func runJavaScriptCode(dir, input string) (stdout, stderr string, err error) {
-	mainJs := filepath.Join(dir, "Main.js")
-	if _, e := os.Stat(mainJs); e != nil {
-		files, _ := filepath.Glob(filepath.Join(dir, "*.js"))
-		if len(files) > 0 {
-			mainJs = files[0]
-		} else {
-			return "", "", fmt.Errorf("JavaScript file not found")
-		}
-	}
-
-	cmd := exec.Command("node", mainJs)
-	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(input)
-	out, execErr := cmd.CombinedOutput()
-
-	if execErr != nil {
-		return "", string(out), execErr
-	}
-	return string(out), "", nil
-}
-
-func runTypeScriptCode(dir, input string) (stdout, stderr string, err error) {
-	mainTs := filepath.Join(dir, "Main.ts")
-	if _, e := os.Stat(mainTs); e != nil {
-		files, _ := filepath.Glob(filepath.Join(dir, "*.ts"))
-		if len(files) > 0 {
-			mainTs = files[0]
-		} else {
-			return "", "", fmt.Errorf("TypeScript file not found")
-		}
-	}
-
-	// Compile TypeScript
-	compileCmd := exec.Command("tsc", mainTs)
-	compileCmd.Dir = dir
-	if compileErr := compileCmd.Run(); compileErr != nil {
-		return "", "", fmt.Errorf("TypeScript compilation failed: %v", compileErr)
-	}
-
-	// Run compiled JavaScript
-	mainJs := strings.TrimSuffix(mainTs, ".ts") + ".js"
-	cmd := exec.Command("node", mainJs)
-	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(input)
-	out, execErr := cmd.CombinedOutput()
-
-	if execErr != nil {
-		return "", string(out), execErr
-	}
-	return string(out), "", nil
-}
-
-func runJavaCode(dir, input string) (stdout, stderr string, err error) {
-	mainJava := filepath.Join(dir, "Main.java")
-	if _, e := os.Stat(mainJava); e != nil {
-		files, _ := filepath.Glob(filepath.Join(dir, "*.java"))
-		if len(files) > 0 {
-			mainJava = files[0]
-		} else {
-			return "", "", fmt.Errorf("Java file not found")
-		}
-	}
-
-	// Compile
-	compileCmd := exec.Command("javac", mainJava)
-	compileCmd.Dir = dir
-	if compileErr := compileCmd.Run(); compileErr != nil {
-		return "", "", fmt.Errorf("Java compilation failed: %v", compileErr)
-	}
-
-	// Run
-	cmd := exec.Command("java", "-cp", dir, "Main")
-	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(input)
-	out, execErr := cmd.CombinedOutput()
-
-	if execErr != nil {
-		return "", string(out), execErr
-	}
-	return string(out), "", nil
-}
-
-func runCppCode(dir, input string) (stdout, stderr string, err error) {
-	mainCpp := filepath.Join(dir, "Main.cpp")
-	if _, e := os.Stat(mainCpp); e != nil {
-		files, _ := filepath.Glob(filepath.Join(dir, "*.cpp"))
-		if len(files) > 0 {
-			mainCpp = files[0]
-		} else {
-			return "", "", fmt.Errorf("C++ file not found")
-		}
-	}
-
-	exePath := filepath.Join(dir, "main")
-	compileCmd := exec.Command("g++", "-o", exePath, mainCpp)
-	if compileErr := compileCmd.Run(); compileErr != nil {
-		return "", "", fmt.Errorf("C++ compilation failed: %v", compileErr)
-	}
-
-	cmd := exec.Command(exePath)
-	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(input)
-	out, execErr := cmd.CombinedOutput()
-
-	if execErr != nil {
-		return "", string(out), execErr
-	}
-	return string(out), "", nil
-}
-
-func runCCode(dir, input string) (stdout, stderr string, err error) {
-	mainC := filepath.Join(dir, "Main.c")
-	if _, e := os.Stat(mainC); e != nil {
-		files, _ := filepath.Glob(filepath.Join(dir, "*.c"))
-		if len(files) > 0 {
-			mainC = files[0]
-		} else {
-			return "", "", fmt.Errorf("C file not found")
-		}
-	}
-
-	exePath := filepath.Join(dir, "main")
-	compileCmd := exec.Command("gcc", "-o", exePath, mainC)
-	if compileErr := compileCmd.Run(); compileErr != nil {
-		return "", "", fmt.Errorf("C compilation failed: %v", compileErr)
-	}
-
-	cmd := exec.Command(exePath)
-	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(input)
-	out, execErr := cmd.CombinedOutput()
-
-	if execErr != nil {
-		return "", string(out), execErr
-	}
-	return string(out), "", nil
-}
-
-func runGoCode(dir, input string) (stdout, stderr string, err error) {
-	mainGo := filepath.Join(dir, "main.go")
-	if _, e := os.Stat(mainGo); e != nil {
-		files, _ := filepath.Glob(filepath.Join(dir, "*.go"))
-		if len(files) > 0 {
-			mainGo = files[0]
-		} else {
-			return "", "", fmt.Errorf("Go file not found")
-		}
-	}
-
-	cmd := exec.Command("go", "run", mainGo)
-	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(input)
-	out, execErr := cmd.CombinedOutput()
-
-	if execErr != nil {
-		return "", string(out), execErr
-	}
-	return string(out), "", nil
-}
-
-func runRustCode(dir, input string) (stdout, stderr string, err error) {
-	mainRs := filepath.Join(dir, "main.rs")
-	if _, e := os.Stat(mainRs); e != nil {
-		files, _ := filepath.Glob(filepath.Join(dir, "*.rs"))
-		if len(files) > 0 {
-			mainRs = files[0]
-		} else {
-			return "", "", fmt.Errorf("Rust file not found")
-		}
-	}
-
-	exePath := filepath.Join(dir, "main")
-	compileCmd := exec.Command("rustc", "-o", exePath, mainRs)
-	if compileErr := compileCmd.Run(); compileErr != nil {
-		return "", "", fmt.Errorf("Rust compilation failed: %v", compileErr)
-	}
-
-	cmd := exec.Command(exePath)
-	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(input)
-	out, execErr := cmd.CombinedOutput()
-
-	if execErr != nil {
-		return "", string(out), execErr
-	}
-	return string(out), "", nil
-}
-
-func runSwiftCode(dir, input string) (stdout, stderr string, err error) {
-	mainSwift := filepath.Join(dir, "main.swift")
-	if _, e := os.Stat(mainSwift); e != nil {
-		files, _ := filepath.Glob(filepath.Join(dir, "*.swift"))
-		if len(files) > 0 {
-			mainSwift = files[0]
-		} else {
-			return "", "", fmt.Errorf("Swift file not found")
-		}
-	}
-
-	cmd := exec.Command("swift", mainSwift)
-	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(input)
-	out, execErr := cmd.CombinedOutput()
-
-	if execErr != nil {
-		return "", string(out), execErr
-	}
-	return string(out), "", nil
-}
-
-func runRubyCode(dir, input string) (stdout, stderr string, err error) {
-	mainRb := filepath.Join(dir, "main.rb")
-	if _, e := os.Stat(mainRb); e != nil {
-		files, _ := filepath.Glob(filepath.Join(dir, "*.rb"))
-		if len(files) > 0 {
-			mainRb = files[0]
-		} else {
-			return "", "", fmt.Errorf("Ruby file not found")
-		}
-	}
-
-	cmd := exec.Command("ruby", mainRb)
-	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(input)
-	out, execErr := cmd.CombinedOutput()
-
-	if execErr != nil {
-		return "", string(out), execErr
-	}
-	return string(out), "", nil
-}
-
-func runBashCode(dir, input string) (stdout, stderr string, err error) {
-	// Try common bash file names
-	var bashFile string
-	possibleNames := []string{"main.sh", "script.sh", "Main.sh", "Script.sh"}
-	for _, name := range possibleNames {
-		path := filepath.Join(dir, name)
-		if _, e := os.Stat(path); e == nil {
-			bashFile = path
-			break
-		}
-	}
-
-	if bashFile == "" {
-		// Try to find any .sh or .bash file
-		files, _ := filepath.Glob(filepath.Join(dir, "*.sh"))
-		if len(files) > 0 {
-			bashFile = files[0]
-		} else {
-			files, _ = filepath.Glob(filepath.Join(dir, "*.bash"))
-			if len(files) > 0 {
-				bashFile = files[0]
-			} else {
-				return "", "", fmt.Errorf("Bash file not found")
-			}
-		}
-	}
-
-	cmd := exec.Command("bash", bashFile)
-	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(input)
-	out, execErr := cmd.CombinedOutput()
-
-	if execErr != nil {
-		return "", string(out), execErr
-	}
-	return string(out), "", nil
-}
-
-func runSqlCode(dir, input string) (stdout, stderr string, err error) {
-	// SQL execution would need a database connection
-	// For now, return an error indicating SQL needs special handling
-	return "", "", fmt.Errorf("SQL execution requires database setup")
+	json.NewEncoder(w).Encode(payload)
 }
 
 func abs(p string) string {
@@ -1063,8 +746,12 @@ func createProblem(w http.ResponseWriter, r *http.Request) {
 	req.ID = strings.ReplaceAll(req.ID, "--", "-")
 
 	// Create problem directory
-	problemDir := filepath.Join(dataDir, req.ID)
-	if err := os.MkdirAll(problemDir, 0755); err != nil {
+	problemDir, err := safeJoin(dataDir, req.ID)
+	if err != nil {
+		http.Error(w, "Invalid problem id", http.StatusBadRequest)
+		return
+	}
+	if err := os.MkdirAll(problemDir, 0o755); err != nil {
 		log.Printf("Failed to create problem directory: %v", err)
 		http.Error(w, "Internal server error", 500)
 		return
@@ -1154,7 +841,11 @@ func getTestCases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	problemDir := filepath.Join(dataDir, path, "v1")
+	problemDir, err := safeJoin(dataDir, path, "v1")
+	if err != nil {
+		http.Error(w, "Invalid problem id", http.StatusBadRequest)
+		return
+	}
 
 	// Try different possible locations for test cases
 	var publicDir string
@@ -1217,7 +908,11 @@ func deleteAllTestCases(w http.ResponseWriter, r *http.Request, problemID string
 		return
 	}
 
-	problemDir := filepath.Join(dataDir, problemID, "v1")
+	problemDir, err := safeJoin(dataDir, problemID, "v1")
+	if err != nil {
+		http.Error(w, "Invalid problem id", http.StatusBadRequest)
+		return
+	}
 
 	// Try different possible locations for test cases
 	var publicDir string
@@ -1279,7 +974,11 @@ func updateTestCases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	problemDir := filepath.Join(dataDir, path, "v1")
+	problemDir, err := safeJoin(dataDir, path, "v1")
+	if err != nil {
+		http.Error(w, "Invalid problem id", http.StatusBadRequest)
+		return
+	}
 
 	// Try different possible locations for test cases
 	var publicDir string
@@ -1329,7 +1028,11 @@ func updateTestCases(w http.ResponseWriter, r *http.Request) {
 }
 
 func listUploadedFiles(w http.ResponseWriter, r *http.Request, problemID string) {
-	uploadDir := filepath.Join(dataDir, problemID, "uploads")
+	uploadDir, err := safeJoin(dataDir, problemID, "uploads")
+	if err != nil {
+		http.Error(w, "Invalid problem id", http.StatusBadRequest)
+		return
+	}
 	log.Printf("Listing files in directory: %s", uploadDir)
 
 	files, err := os.ReadDir(uploadDir)
@@ -1366,10 +1069,14 @@ func listUploadedFiles(w http.ResponseWriter, r *http.Request, problemID string)
 }
 
 func deleteUploadedFile(w http.ResponseWriter, r *http.Request, problemID, filename string) {
-	filePath := filepath.Join(dataDir, problemID, "uploads", filename)
+	filePath, err := safeJoin(dataDir, problemID, "uploads", filepath.Base(filename))
+	if err != nil {
+		http.Error(w, "Invalid path", http.StatusBadRequest)
+		return
+	}
 	log.Printf("Deleting file: %s", filePath)
 
-	err := os.Remove(filePath)
+	err = os.Remove(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			http.Error(w, "File not found", 404)
@@ -1442,7 +1149,12 @@ func uploadFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Create problem-specific uploads directory
-	uploadDir := filepath.Join(dataDir, problemID, "uploads")
+	uploadDir, err := safeJoin(dataDir, problemID, "uploads")
+	if err != nil {
+		log.Printf("Rejected upload for problem id %q: %v", problemID, err)
+		http.Error(w, "Invalid problem id", http.StatusBadRequest)
+		return
+	}
 	log.Printf("Creating upload directory: %s", uploadDir)
 	if err := os.MkdirAll(uploadDir, 0755); err != nil {
 		log.Printf("Failed to create upload directory: %v", err)
@@ -1482,48 +1194,6 @@ func getEnv(k, d string) string {
 		return d
 	}
 	return v
-}
-
-// findPythonCommand finds the correct Python command for the current platform
-// On Windows, tries: py -3, py, python, python3
-// On Unix/Mac, tries: python3, python
-func findPythonCommand() string {
-	var candidates []string
-	
-	if strings.HasPrefix(runtime.GOOS, "windows") {
-		// On Windows, try py launcher with -3 flag first (recommended)
-		// Then try other options
-		candidates = []string{"py", "python", "python3"}
-	} else {
-		// On Unix/Mac, prefer python3
-		candidates = []string{"python3", "python"}
-	}
-	
-	for _, cmd := range candidates {
-		if path, err := exec.LookPath(cmd); err == nil {
-			// Verify it's actually Python by checking version
-			// For Windows py launcher, use -3 flag
-			var testCmd *exec.Cmd
-			if cmd == "py" && strings.HasPrefix(runtime.GOOS, "windows") {
-				testCmd = exec.Command(path, "-3", "--version")
-			} else {
-				testCmd = exec.Command(path, "--version")
-			}
-			
-			if err := testCmd.Run(); err == nil {
-				log.Printf("Found Python command: %s (at %s)", cmd, path)
-				// Return with -3 flag for py on Windows
-				if cmd == "py" && strings.HasPrefix(runtime.GOOS, "windows") {
-					return "py -3"
-				}
-				return cmd
-			}
-		}
-	}
-	
-	// Fallback to python3 if nothing found (will give better error message)
-	log.Printf("Warning: No Python command found, defaulting to python3")
-	return "python3"
 }
 
 func generateQuestions(w http.ResponseWriter, r *http.Request) {
@@ -3356,8 +3026,11 @@ Constraints:
 
 func saveGeneratedProblem(problem Problem) error {
 	// Create problem directory
-	problemDir := filepath.Join(dataDir, problem.ID)
-	if err := os.MkdirAll(problemDir, 0755); err != nil {
+	problemDir, err := safeJoin(dataDir, problem.ID)
+	if err != nil {
+		return fmt.Errorf("invalid problem id %q: %v", problem.ID, err)
+	}
+	if err := os.MkdirAll(problemDir, 0o755); err != nil {
 		return fmt.Errorf("failed to create problem directory: %v", err)
 	}
 

@@ -1,0 +1,52 @@
+# CeesarCode, single-command local stack.
+#
+#   make start      build the sandbox image, then start this stack
+#   make stop       stop it
+#   make logs       follow logs
+#
+# The port is published to 127.0.0.1 only, so a clone-and-run instance is never
+# reachable from the network. Override with CQ_PUBLISH if you deliberately want more.
+#
+# The app container mounts the host Docker socket so the executor can start one
+# throwaway sandbox container per submission. Sandbox containers do NOT get the socket,
+# have no network, and run with a read-only root filesystem. See docs/SANDBOX.md.
+
+name: ceesarcode
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: config/Dockerfile
+    image: ceesarcode/app:local
+    ports:
+      - "${CQ_PUBLISH:-127.0.0.1:8080}:8080"
+    environment:
+      CQ_BIND: "0.0.0.0"
+      CQ_WEB_DIR: "/app/web"
+      CQ_DATA_DIR: "/app/data/problems"
+      CQ_EXECUTOR: "/app/executor"
+      CQ_RUNTIME_DIR: "/runtime"
+      CQ_SANDBOX_IMAGE: "ceesarcode/sandbox:latest"
+      CQ_SANDBOX_VOLUME: "ceesarcode-runtime"
+      EXECUTION_TIMEOUT_SECONDS: "${EXECUTION_TIMEOUT_SECONDS:-10}"
+      MAX_MEMORY_MB: "${MAX_MEMORY_MB:-256}"
+    volumes:
+      # Problems and uploads persist on the host.
+      - ./data:/app/data
+      # Shared with every sandbox container, which mounts it at /runtime.
+      - ceesarcode-runtime:/runtime
+      # Required so the executor can run `docker run`. The sandbox itself never sees it.
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  ceesarcode-runtime:
+    # A fixed name so the executor can reference it by name in `docker run -v`.
+    name: ceesarcode-runtime

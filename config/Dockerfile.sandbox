@@ -1,0 +1,84 @@
+# CeesarCode sandbox image: every supported language toolchain in one image.
+#
+# The executor runs each submission in a throwaway container from this image with
+# --network=none, a read-only root filesystem, a memory cap, a pid cap, and all
+# capabilities dropped. Nothing here is trusted at runtime; it only supplies compilers.
+#
+# Base is the official Swift image because Swift is the hardest toolchain to install on
+# plain Ubuntu. It is Ubuntu 22.04 plus clang and the Swift toolchain.
+FROM swift:6.0-jammy
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV LANG=C.UTF-8
+
+# Fail a piped RUN if any stage fails, so a broken toolchain download cannot silently
+# produce a half-populated image.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Base utilities plus the distro-packaged toolchains.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        gnupg \
+        unzip \
+        xz-utils \
+        bash \
+        sqlite3 \
+        gcc \
+        g++ \
+        python3 \
+        python3-pip \
+        python3-numpy \
+        python3-pandas \
+        default-jdk-headless \
+        ruby-full \
+    && rm -rf /var/lib/apt/lists/*
+
+# Node.js 20 and the TypeScript compiler.
+RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && npm install -g typescript@5.6.3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Go.
+ARG GO_VERSION=1.23.4
+RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+        | tar -C /usr/local -xzf - \
+    && ln -sf /usr/local/go/bin/go /usr/local/bin/go
+
+# Rust.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+ARG RUST_VERSION=1.83.0
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --no-modify-path --default-toolchain "${RUST_VERSION}" \
+    && rustc --version
+
+# Kotlin.
+ARG KOTLIN_VERSION=2.0.21
+RUN curl -fsSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" \
+        -o /tmp/kotlin.zip \
+    && unzip -q /tmp/kotlin.zip -d /opt \
+    && ln -sf /opt/kotlinc/bin/kotlinc /usr/local/bin/kotlinc \
+    && rm /tmp/kotlin.zip
+
+# Scala 3 (provides scalac and scala).
+ARG SCALA_VERSION=3.5.2
+RUN curl -fsSL "https://github.com/scala/scala3/releases/download/${SCALA_VERSION}/scala3-${SCALA_VERSION}.tar.gz" \
+        -o /tmp/scala.tgz \
+    && tar -xzf /tmp/scala.tgz -C /opt \
+    && ln -sf /opt/scala3-${SCALA_VERSION}/bin/scalac /usr/local/bin/scalac \
+    && ln -sf /opt/scala3-${SCALA_VERSION}/bin/scala /usr/local/bin/scala \
+    && rm /tmp/scala.tgz
+
+# The executor runs submissions as root inside this container. That is bounded by
+# --network=none, --read-only, --cap-drop=ALL, --pids-limit and the memory cap, so the
+# container is the security boundary, not the user id.
+WORKDIR /runtime
+
+# Smoke-test target: `docker run --rm ceesarcode/sandbox:latest verify`.
+COPY scripts/sandbox-verify.sh /usr/local/bin/verify
+RUN chmod +x /usr/local/bin/verify
+
+CMD ["/usr/local/bin/verify"]

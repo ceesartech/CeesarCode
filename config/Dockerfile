@@ -1,63 +1,55 @@
-# CeesarCode Production Dockerfile
-# Compatible with Linux, macOS (via Docker Desktop), and Windows (via Docker Desktop)
+# syntax=docker/dockerfile:1
+#
+# CeesarCode application image: builds the frontend, the Go backend, and the Rust
+# executor, then ships them with the Docker CLI so the executor can start sandbox
+# containers. This image is the only thing `docker compose up` needs to build.
 
-FROM ubuntu:22.04
+FROM node:20-bookworm AS frontend
+WORKDIR /src
+COPY src/frontend/package.json src/frontend/package-lock.json* ./
+# npm ci needs the lockfile; fall back to install so a clone without one still builds.
+RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+COPY src/frontend/ ./
+RUN npm run build
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    curl \
-    build-essential \
-    pkg-config \
-    libssl-dev \
+FROM golang:1.25-bookworm AS backend
+WORKDIR /src
+COPY src/backend/go.mod src/backend/go.sum* ./
+RUN go mod download
+COPY src/backend/ ./
+RUN CGO_ENABLED=0 go build -trimpath -o /out/server .
+
+FROM rust:1.83-bookworm AS executor
+WORKDIR /src
+COPY src/executor/ ./
+RUN cargo build --release
+
+FROM ubuntu:24.04
+# Fail a piped RUN if any stage of the pipe fails, so a broken download cannot
+# silently produce an empty archive.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Go
-ENV GO_VERSION=1.21.5
-RUN curl -fsSL https://golang.org/dl/go${GO_VERSION}.linux-amd64.tar.gz | tar -C /usr/local -xzf -
-ENV PATH=$PATH:/usr/local/go/bin
+# Static Docker client only. The daemon is the host's, reached through the mounted socket.
+ARG DOCKER_CLI_VERSION=27.3.1
+RUN curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz" \
+        | tar -xz --strip-components=1 -C /usr/local/bin docker/docker \
+    && docker --version
 
-# Install Rust
-ENV RUSTUP_HOME=/usr/local/rustup \
-    CARGO_HOME=/usr/local/cargo \
-    PATH=/usr/local/cargo/bin:$PATH
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-
-# Install Node.js
-RUN curl -fsSL https://deb.nodesource.com/setup_18.x | bash - && \
-    apt-get install -y nodejs
-
-# Install Python ML libraries
-RUN apt-get update && apt-get install -y python3 python3-pip && \
-    pip3 install --break-system-packages pandas numpy scikit-learn matplotlib
-
-# Set working directory
 WORKDIR /app
+COPY --from=frontend /src/dist ./web
+COPY --from=backend  /out/server ./server
+COPY --from=executor /src/target/release/executor ./executor
 
-# Copy source code
-COPY . .
+ENV CQ_WEB_DIR=/app/web \
+    CQ_DATA_DIR=/app/data/problems \
+    CQ_EXECUTOR=/app/executor \
+    CQ_RUNTIME_DIR=/runtime \
+    CQ_SANDBOX_IMAGE=ceesarcode/sandbox:latest \
+    CQ_SANDBOX_VOLUME=ceesarcode-runtime \
+    CQ_BIND=0.0.0.0
 
-# Build Rust executor
-RUN cd src/executor && cargo build --release
-
-# Build Go backend
-RUN cd src/backend && go mod tidy && go build -o ../../bin/server .
-
-# Build React frontend
-RUN cd src/frontend && npm install && npm run build
-
-# Create production directory
-RUN mkdir -p /app/dist && \
-    cp -r src/frontend/dist/* /app/dist/ && \
-    cp bin/server /app/dist/ && \
-    cp -r src/executor/target/release /app/dist/ && \
-    cp -r data /app/dist/
-
-# Expose port
 EXPOSE 8080
-
-# Set production environment
-ENV NODE_ENV=production
-ENV GO_ENV=production
-
-# Run the application
-CMD ["./dist/server"]
+CMD ["/app/server"]

@@ -21,8 +21,15 @@
 /dist/release/
 
 # Frontend build artifacts
-/frontend/dist/
+# The real path is src/frontend/dist; the old /frontend/dist rule never matched it.
+src/frontend/dist/
 /dist/
+
+# Compiled backend binary (rebuilt by `make start`)
+src/backend/ceesarcode
+
+# Shared sandbox runtime directory used by native runs
+runtime/
 
 # =============================================================================
 # Dependencies & Package Managers
@@ -34,10 +41,9 @@ node_modules/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
-package-lock.json
+# package-lock.json is COMMITTED: `npm ci` in CI and in the image requires it.
 
-# Go modules
-go.sum
+# Go: go.sum is COMMITTED. Ignoring it made a clean clone unbuildable without network.
 
 # Rust dependencies (keep Cargo.lock for applications)
 # /executor-rs/Cargo.lock  # Keep this for reproducible builds
@@ -47,6 +53,7 @@ go.sum
 venv/
 env/
 .env
+.pytest_cache/
 
 # =============================================================================
 # Logs & Temporary Files
@@ -250,7 +257,7 @@ wheels/
 
 # Rust
 **/*.rs.bk
-Cargo.lock
+# Cargo.lock is COMMITTED: the executor is an application, not a library.
 
 # Go
 *.exe

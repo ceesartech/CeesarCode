@@ -1,33 +1,78 @@
+//! CeesarCode sandboxed executor.
+//!
+//! Every submission runs inside a throwaway Docker container. The container has no
+//! network, a read-only root filesystem, a memory cap, a pid cap, and all Linux
+//! capabilities dropped. The only writable path is the shared runtime volume, which
+//! holds the submission itself.
+//!
+//! Two modes:
+//!   judge  - run the submission once per `.in` file and compare stdout to the matching
+//!            `.out` file. Expected outputs never enter the sandbox.
+//!   run    - run the submission once with a caller-supplied stdin and return stdout,
+//!            stderr, and the exit code. Used by the editor's Run button.
+//!
+//! Configuration (environment):
+//!   CQ_SANDBOX_IMAGE   image with the language toolchains (default ceesarcode/sandbox:latest)
+//!   CQ_SANDBOX_VOLUME  named volume shared with the sandbox (default ceesarcode-runtime)
+//!   CQ_RUNTIME_DIR     mount point of that volume inside this process (default /runtime)
+//!   CQ_DOCKER          docker client binary (default docker)
 
-use anyhow::*;
-use serde::Deserialize;
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use std::process::Command;
-use std::fs;
-use std::path::Path;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Cap on captured stdout and stderr per run. A submission that prints without bound is
+/// truncated here instead of exhausting this process's memory.
+const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+const DEFAULT_TIMEOUT_SECONDS: u64 = 10;
+const DEFAULT_MEMORY_MB: u64 = 256;
 
 #[derive(Deserialize)]
-struct Job{ submission_id:String, problem_bundle:String, submission_dir:String, language:String }
-
-fn main() -> Result<()> {
-    let mut s=String::new(); std::io::stdin().read_to_string(&mut s)?;
-    eprintln!("Executor received: {}", s);
-    let job: Job = serde_json::from_str(&s)?;
-
-    // Run the code and check against test cases
-    let result = execute_submission(&job)?;
-    println!("{}", serde_json::to_string(&result)?);
-    Ok(())
+struct Job {
+    submission_id: String,
+    #[serde(default)]
+    problem_bundle: String,
+    submission_dir: String,
+    language: String,
+    /// "judge" (default) or "run".
+    #[serde(default = "default_mode")]
+    mode: String,
+    /// stdin for run mode.
+    #[serde(default)]
+    stdin: String,
+    #[serde(default)]
+    timeout_seconds: u64,
+    #[serde(default)]
+    memory_mb: u64,
 }
 
-#[derive(serde::Serialize)]
+fn default_mode() -> String {
+    "judge".to_string()
+}
+
+#[derive(Serialize, Default)]
 struct ExecutionResult {
     verdict: String,
     tests: Vec<TestResult>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    stdout: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    stderr: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    exit_code: i32,
 }
 
-#[derive(serde::Serialize)]
+fn is_zero(n: &i32) -> bool {
+    *n == 0
+}
+
+#[derive(Serialize)]
 struct TestResult {
     name: String,
     status: String,
@@ -35,658 +80,720 @@ struct TestResult {
     message: String,
 }
 
-fn execute_submission(job: &Job) -> Result<ExecutionResult> {
-    let start_time = Instant::now();
+/// How to build and run one language inside the sandbox.
+struct LangSpec {
+    /// The source file the submission must provide.
+    source: &'static str,
+    /// Shell command run in the submission directory. May compile and then run.
+    cmd: &'static str,
+    /// True when the language is judged by executing a SQLite script.
+    sql: bool,
+}
 
-    // For SQL and other languages that don't have traditional test cases,
-    // just run the code and return the result
-    if job.language.as_str() == "sql" {
-        let run_result = run_sql(&job.submission_dir, "");
-        let execution_time = start_time.elapsed().as_millis() as u64;
+fn lang_spec(language: &str) -> Option<LangSpec> {
+    let spec = match language {
+        "python" => LangSpec { source: "Main.py", cmd: "python3 Main.py", sql: false },
+        "cpp" => LangSpec {
+            source: "Main.cpp",
+            cmd: "g++ -O2 -std=c++17 -o main Main.cpp && ./main",
+            sql: false,
+        },
+        "c" => LangSpec {
+            source: "Main.c",
+            cmd: "gcc -O2 -std=c11 -o main Main.c && ./main",
+            sql: false,
+        },
+        "java" => LangSpec { source: "Main.java", cmd: "javac -d . Main.java && java Main", sql: false },
+        "kotlin" => LangSpec {
+            source: "Main.kt",
+            cmd: "kotlinc Main.kt -include-runtime -d Main.jar && java -jar Main.jar",
+            sql: false,
+        },
+        "scala" => LangSpec {
+            source: "Main.scala",
+            cmd: "scalac -d . Main.scala && scala Main",
+            sql: false,
+        },
+        "go" => LangSpec { source: "main.go", cmd: "go run main.go", sql: false },
+        "rust" => LangSpec { source: "main.rs", cmd: "rustc -O -o main main.rs && ./main", sql: false },
+        "swift" => LangSpec { source: "main.swift", cmd: "swift main.swift", sql: false },
+        "ruby" => LangSpec { source: "main.rb", cmd: "ruby main.rb", sql: false },
+        "javascript" => LangSpec { source: "main.js", cmd: "node main.js", sql: false },
+        "typescript" => LangSpec {
+            source: "main.ts",
+            cmd: "tsc --outDir . --target ES2020 --module commonjs --skipLibCheck main.ts && node main.js",
+            sql: false,
+        },
+        "bash" | "sh" => LangSpec { source: "script.sh", cmd: "bash script.sh", sql: false },
+        "sql" => LangSpec {
+            source: "Main.sql",
+            // Works with either a prebuilt database (db.sqlite, staged by the executor) or a
+            // schema.sql it stages and applies first.
+            cmd: "if [ -f schema.sql ]; then sqlite3 -batch db.sqlite < schema.sql; fi; \
+                  sqlite3 -batch db.sqlite < Main.sql",
+            sql: true,
+        },
+        _ => return None,
+    };
+    Some(spec)
+}
 
-        if run_result.is_ok() {
-            let output = run_result.unwrap();
-            Ok(ExecutionResult {
-                verdict: "Accepted".to_string(),
-                tests: vec![TestResult {
-                    name: "query".to_string(),
-                    status: "AC".to_string(),
-                    time_ms: execution_time,
-                    message: format!("Query executed successfully: {}", output.chars().take(50).collect::<String>()),
-                }],
-            })
-        } else {
-            let e = run_result.unwrap_err();
-            Ok(ExecutionResult {
-                verdict: "Rejected".to_string(),
-                tests: vec![TestResult {
-                    name: "query".to_string(),
-                    status: "RE".to_string(),
-                    time_ms: execution_time,
-                    message: format!("Runtime error: {}", e),
-                }],
-            })
+/// A finished container run.
+struct RunOut {
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+    timed_out: bool,
+    elapsed_ms: u64,
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+/// Reject any path that escapes the runtime volume. Without this a caller-controlled
+/// `submission_dir` such as `/runtime/../../etc` would be mounted into the sandbox.
+fn validate_under_runtime(path: &str, runtime_dir: &str) -> Result<PathBuf> {
+    let runtime = Path::new(runtime_dir)
+        .canonicalize()
+        .with_context(|| format!("runtime dir {runtime_dir} is not accessible"))?;
+    let candidate = Path::new(path);
+    // The path may not exist yet, so canonicalize the parent that does.
+    let resolved = if candidate.exists() {
+        candidate.canonicalize()?
+    } else {
+        let parent = candidate
+            .parent()
+            .ok_or_else(|| anyhow!("submission_dir {path} has no parent"))?;
+        parent
+            .canonicalize()
+            .with_context(|| format!("submission_dir parent for {path} is not accessible"))?
+            .join(
+                candidate
+                    .file_name()
+                    .ok_or_else(|| anyhow!("submission_dir {path} has no file name"))?,
+            )
+    };
+    if !resolved.starts_with(&runtime) {
+        bail!(
+            "submission_dir {} resolves outside the runtime dir {}",
+            resolved.display(),
+            runtime.display()
+        );
+    }
+    Ok(resolved)
+}
+
+/// Build the `docker run` argv for one execution. Kept pure so it can be unit tested
+/// without a Docker daemon.
+fn docker_argv(
+    docker: &str,
+    image: &str,
+    volume: &str,
+    workdir_in_container: &str,
+    memory_mb: u64,
+    container_name: &str,
+    cmd: &str,
+) -> Vec<String> {
+    let mem = format!("{memory_mb}m");
+    let cpus = "1";
+    let pids = "128";
+    vec![
+        docker.to_string(),
+        "run".into(),
+        "--rm".into(),
+        "-i".into(),
+        "--name".into(),
+        container_name.into(),
+        "--network=none".into(),
+        format!("--memory={mem}"),
+        format!("--memory-swap={mem}"),
+        format!("--cpus={cpus}"),
+        format!("--pids-limit={pids}"),
+        "--read-only".into(),
+        "--tmpfs=/tmp:rw,size=64m,exec".into(),
+        "--cap-drop=ALL".into(),
+        "--security-opt=no-new-privileges".into(),
+        "-e".into(),
+        "HOME=/tmp".into(),
+        "-e".into(),
+        "TMPDIR=/tmp".into(),
+        "-e".into(),
+        "GOCACHE=/tmp/go-cache".into(),
+        "-e".into(),
+        "GOPATH=/tmp/go".into(),
+        "-e".into(),
+        "GOFLAGS=-mod=mod".into(),
+        "-v".into(),
+        format!("{volume}:/runtime"),
+        "-w".into(),
+        workdir_in_container.into(),
+        image.into(),
+        "sh".into(),
+        "-c".into(),
+        cmd.into(),
+    ]
+}
+
+/// Read a stream, keeping at most `MAX_OUTPUT_BYTES` but draining the rest so the
+/// writer never blocks on a full pipe.
+fn read_capped<R: Read>(mut r: R) -> String {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() < MAX_OUTPUT_BYTES {
+                    let room = MAX_OUTPUT_BYTES - kept.len();
+                    kept.extend_from_slice(&buf[..room.min(n)]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&kept).to_string()
+}
+
+fn run_container(
+    argv: Vec<String>,
+    stdin_data: &str,
+    timeout: Duration,
+    container_name: &str,
+) -> Result<RunOut> {
+    let started = Instant::now();
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to start {}", argv[0]))?;
+
+    let mut child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("no stdin handle"))?;
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("no stdout handle"))?;
+    let child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("no stderr handle"))?;
+
+    // Feed stdin on its own thread: a submission that never reads must not deadlock us.
+    let input = stdin_data.to_string();
+    let writer = thread::spawn(move || {
+        let _ = child_stdin.write_all(input.as_bytes());
+        // Dropping the handle closes the pipe, which signals EOF to the program.
+    });
+
+    let out_reader = thread::spawn(move || read_capped(child_stdout));
+    let err_reader = thread::spawn(move || read_capped(child_stderr));
+
+    // Watchdog: if the container outlives the budget, kill it by name. Killing the
+    // container (not just the client) is what actually stops the submission.
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let docker = argv[0].clone();
+    let name = container_name.to_string();
+    let watchdog = thread::spawn(move || -> bool {
+        match done_rx.recv_timeout(timeout) {
+            Ok(()) => false,
+            Err(_) => {
+                let _ = Command::new(&docker)
+                    .args(["kill", &name])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                true
+            }
+        }
+    });
+
+    let status = child.wait()?;
+    // Release the watchdog, then learn whether it already fired.
+    let _ = done_tx.send(());
+    let timed_out = watchdog.join().unwrap_or(false);
+
+    let _ = writer.join();
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+
+    Ok(RunOut {
+        stdout,
+        stderr,
+        exit_code: status.code().unwrap_or(-1),
+        timed_out,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Copy a problem's public inputs into the submission directory so the sandbox can read
+/// them. Expected outputs (`.out`) are deliberately never copied: a submission that could
+/// read them would just print the answer.
+fn stage_inputs(problem_public: &Path, submission_dir: &Path) -> Result<Vec<PathBuf>> {
+    let inputs_dir = submission_dir.join("inputs");
+    std::fs::create_dir_all(&inputs_dir)?;
+    let mut staged = Vec::new();
+    for entry in std::fs::read_dir(problem_public)? {
+        let entry = entry?;
+        let path = entry.path();
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("in") => {
+                let name = path
+                    .file_name()
+                    .ok_or_else(|| anyhow!("input file without a name"))?;
+                std::fs::copy(&path, inputs_dir.join(name))?;
+                staged.push(path);
+            }
+            // A SQL problem needs its schema or a prebuilt database inside the sandbox.
+            Some("sql") => {
+                if path.file_name().and_then(|n| n.to_str()) == Some("schema.sql") {
+                    std::fs::copy(&path, submission_dir.join("schema.sql"))?;
+                }
+            }
+            Some("db") => {
+                std::fs::copy(&path, submission_dir.join("db.sqlite"))?;
+            }
+            _ => {}
+        }
+    }
+    staged.sort();
+    Ok(staged)
+}
+
+fn compare(expected: &str, actual: &str) -> bool {
+    // Trailing whitespace is not part of the answer; interior whitespace is.
+    expected.trim() == actual.trim()
+}
+
+fn container_name_for(submission_id: &str, index: usize) -> String {
+    // submission_id is a server-generated UUID, but sanitize anyway so a hostile value
+    // cannot inject extra docker flags through --name.
+    let safe: String = submission_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(48)
+        .collect();
+    format!("cq-{safe}-{index}")
+}
+
+fn execute(job: &Job) -> Result<ExecutionResult> {
+    let spec = lang_spec(&job.language)
+        .ok_or_else(|| anyhow!("Unsupported language: {}", job.language))?;
+
+    let runtime_dir = env_or("CQ_RUNTIME_DIR", "/runtime");
+    let submission_dir = validate_under_runtime(&job.submission_dir, &runtime_dir)?;
+
+    let source = submission_dir.join(spec.source);
+    if !source.exists() {
+        return Ok(ExecutionResult {
+            verdict: "Error".into(),
+            tests: vec![TestResult {
+                name: "error".into(),
+                status: "IE".into(),
+                time_ms: 0,
+                message: format!("{} not found in submission", spec.source),
+            }],
+            ..Default::default()
+        });
+    }
+
+    let docker = env_or("CQ_DOCKER", "docker");
+    let image = env_or("CQ_SANDBOX_IMAGE", "ceesarcode/sandbox:latest");
+    let volume = env_or("CQ_SANDBOX_VOLUME", "ceesarcode-runtime");
+    let timeout = Duration::from_secs(if job.timeout_seconds == 0 {
+        DEFAULT_TIMEOUT_SECONDS
+    } else {
+        job.timeout_seconds
+    });
+    let memory_mb = if job.memory_mb == 0 {
+        DEFAULT_MEMORY_MB
+    } else {
+        job.memory_mb
+    };
+    let workdir = submission_dir.to_string_lossy().to_string();
+
+    if job.mode == "run" {
+        return run_mode(
+            job, &spec, &docker, &image, &volume, &workdir, timeout, memory_mb,
+        );
+    }
+    judge_mode(
+        job, &spec, &docker, &image, &volume, &workdir, timeout, memory_mb,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mode(
+    job: &Job,
+    spec: &LangSpec,
+    docker: &str,
+    image: &str,
+    volume: &str,
+    workdir: &str,
+    timeout: Duration,
+    memory_mb: u64,
+) -> Result<ExecutionResult> {
+    if spec.sql {
+        stage_problem_data(&job.problem_bundle, Path::new(workdir))?;
+    }
+    let name = container_name_for(&job.submission_id, 0);
+    let argv = docker_argv(docker, image, volume, workdir, memory_mb, &name, spec.cmd);
+    let out = run_container(argv, &job.stdin, timeout, &name)?;
+
+    let verdict = if out.timed_out {
+        "Time Limit Exceeded"
+    } else if out.exit_code == 0 {
+        "Accepted"
+    } else {
+        "Rejected"
+    };
+    Ok(ExecutionResult {
+        verdict: verdict.into(),
+        tests: vec![TestResult {
+            name: "run".into(),
+            status: if out.timed_out {
+                "TLE".into()
+            } else if out.exit_code == 0 {
+                "AC".into()
+            } else {
+                "RE".into()
+            },
+            time_ms: out.elapsed_ms,
+            message: if out.timed_out {
+                format!("Killed after {}s", timeout.as_secs())
+            } else {
+                out.stderr.clone()
+            },
+        }],
+        stdout: out.stdout,
+        stderr: out.stderr,
+        exit_code: out.exit_code,
+    })
+}
+
+/// Locate the test directory. Most problems keep it at `<bundle>/public`; SQL problems
+/// keep it at `<bundle>/sql/public`.
+fn resolve_public(bundle: &Path) -> Option<PathBuf> {
+    for candidate in [bundle.join("public"), bundle.join("sql").join("public")] {
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn error_result(message: &str) -> ExecutionResult {
+    ExecutionResult {
+        verdict: "Error".into(),
+        tests: vec![TestResult {
+            name: "error".into(),
+            status: "IE".into(),
+            time_ms: 0,
+            message: message.to_string(),
+        }],
+        ..Default::default()
+    }
+}
+
+fn stage_problem_data(problem_bundle: &str, submission_dir: &Path) -> Result<()> {
+    if let Some(public) = resolve_public(Path::new(problem_bundle)) {
+        for entry in std::fs::read_dir(&public)? {
+            let path = entry?.path();
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("sql") if path.file_name().and_then(|n| n.to_str()) == Some("schema.sql") => {
+                    std::fs::copy(&path, submission_dir.join("schema.sql"))?;
+                }
+                Some("db") => {
+                    std::fs::copy(&path, submission_dir.join("db.sqlite"))?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn judge_mode(
+    job: &Job,
+    spec: &LangSpec,
+    docker: &str,
+    image: &str,
+    volume: &str,
+    workdir: &str,
+    timeout: Duration,
+    memory_mb: u64,
+) -> Result<ExecutionResult> {
+    let public = match resolve_public(Path::new(&job.problem_bundle)) {
+        Some(p) => p,
+        None => return Ok(error_result("Test cases not found")),
+    };
+
+    let submission_dir = Path::new(workdir);
+    stage_problem_data(&job.problem_bundle, submission_dir)?;
+    let inputs = stage_inputs(&public, submission_dir)?;
+
+    // Non-SQL tests are driven by .in files. SQL tests have no stdin, so they are driven by
+    // the expected .out files and the database staged above.
+    let mut cases: Vec<(String, Option<PathBuf>, PathBuf)> = Vec::new();
+    if spec.sql {
+        for entry in std::fs::read_dir(&public)? {
+            let p = entry?.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("out") {
+                let name = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                cases.push((name, None, p));
+            }
         }
     } else {
-        // For ML/Data Science problems, copy data files to submission directory
-        let public_dir = Path::new(&job.problem_bundle).join("public");
-        if public_dir.exists() {
-            // Copy data files (CSV, JSON, etc.) to submission directory
-            for entry in fs::read_dir(&public_dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if let Some(extension) = path.extension() {
-                    if extension == "csv" || extension == "json" || extension == "txt" {
-                        let file_name = path.file_name().unwrap();
-                        let dest_path = Path::new(&job.submission_dir).join(file_name);
-                        fs::copy(&path, &dest_path)?;
-                    }
-                }
-            }
-        }
-
-        // Copy uploaded files to submission directory from problem-specific uploads
-        let problem_uploads_dir = Path::new(&job.problem_bundle).join("uploads");
-        if problem_uploads_dir.exists() {
-            for entry in fs::read_dir(&problem_uploads_dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if let Some(extension) = path.extension() {
-                    if extension == "csv" || extension == "json" || extension == "txt" || extension == "xlsx" || extension == "xls" || extension == "py" || extension == "js" || extension == "java" || extension == "cpp" || extension == "sql" {
-                        let file_name = path.file_name().unwrap();
-                        let dest_path = Path::new(&job.submission_dir).join(file_name);
-                        fs::copy(&path, &dest_path)?;
-                    }
-                }
-            }
-        }
-
-        // For other languages, try to find test cases
-        if !public_dir.exists() {
-            return Ok(ExecutionResult {
-                verdict: "Error".to_string(),
-                tests: vec![TestResult {
-                    name: "error".to_string(),
-                    status: "IE".to_string(),
-                    time_ms: 0,
-                    message: "Test cases not found".to_string(),
-                }],
-            });
-        }
-
-        let mut test_results = Vec::new();
-        let mut overall_verdict = "Accepted".to_string();
-
-        let test_files = fs::read_dir(&public_dir)?
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.path().extension().and_then(|s| s.to_str()) == Some("in"))
-            .collect::<Vec<_>>();
-
-        for test_entry in test_files {
-            let test_name = test_entry.file_name()
-                .to_str()
+        for p in &inputs {
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
                 .unwrap_or("unknown")
-                .trim_end_matches(".in")
                 .to_string();
-
-            let input_file = test_entry.path();
-            let output_file = input_file.with_extension("out");
-
-            if !output_file.exists() {
-                test_results.push(TestResult {
-                    name: test_name.clone(),
-                    status: "IE".to_string(),
-                    time_ms: 0,
-                    message: "Expected output file missing".to_string(),
-                });
-                overall_verdict = "Error".to_string();
-                continue;
-            }
-
-            let expected_output = fs::read_to_string(&output_file)?.trim().to_string();
-
-            // Run the submission
-            let test_start_time = Instant::now();
-            let run_result = run_code(&job, &input_file);
-
-            let actual_output = if run_result.is_ok() {
-                run_result.unwrap().trim().to_string()
-            } else {
-                let e = run_result.unwrap_err();
-                test_results.push(TestResult {
-                    name: test_name.clone(),
-                    status: "RE".to_string(),
-                    time_ms: test_start_time.elapsed().as_millis() as u64,
-                    message: format!("Runtime error: {}", e),
-                });
-                overall_verdict = "Rejected".to_string();
-                continue;
-            };
-            let execution_time = test_start_time.elapsed().as_millis() as u64;
-
-            // Compare outputs
-            if actual_output == expected_output {
-                test_results.push(TestResult {
-                    name: test_name,
-                    status: "AC".to_string(),
-                    time_ms: execution_time,
-                    message: "Test passed successfully".to_string(),
-                });
-            } else {
-                test_results.push(TestResult {
-                    name: test_name,
-                    status: "WA".to_string(),
-                    time_ms: execution_time,
-                    message: format!("Expected: '{}', Got: '{}'", expected_output, actual_output),
-                });
-                overall_verdict = "Rejected".to_string();
-            }
+            cases.push((name, Some(p.clone()), p.with_extension("out")));
         }
-
-        Ok(ExecutionResult {
-            verdict: overall_verdict,
-            tests: test_results,
-        })
     }
+    cases.sort_by(|a, b| a.0.cmp(&b.0));
+    if cases.is_empty() {
+        return Ok(error_result("No test cases found"));
+    }
+
+    let mut results = Vec::new();
+    let mut verdict = "Accepted";
+
+    for (index, (name, input_path, expected_path)) in cases.iter().enumerate() {
+        let stdin_data = match input_path {
+            Some(p) => std::fs::read_to_string(p).unwrap_or_default(),
+            None => String::new(),
+        };
+
+        let expected = match std::fs::read_to_string(expected_path) {
+            Ok(v) => v,
+            Err(_) => {
+                results.push(TestResult {
+                    name: name.clone(),
+                    status: "IE".into(),
+                    time_ms: 0,
+                    message: "Expected output file missing".into(),
+                });
+                verdict = "Error";
+                continue;
+            }
+        };
+
+        let container = container_name_for(&job.submission_id, index);
+        let argv = docker_argv(
+            docker, image, volume, workdir, memory_mb, &container, spec.cmd,
+        );
+        let out = run_container(argv, &stdin_data, timeout, &container)?;
+
+        if out.timed_out {
+            results.push(TestResult {
+                name: name.clone(),
+                status: "TLE".into(),
+                time_ms: out.elapsed_ms,
+                message: format!("Killed after {}s", timeout.as_secs()),
+            });
+            verdict = "Rejected";
+            continue;
+        }
+        if out.exit_code != 0 {
+            results.push(TestResult {
+                name: name.clone(),
+                status: "RE".into(),
+                time_ms: out.elapsed_ms,
+                message: format!("Runtime error: {}", out.stderr.trim()),
+            });
+            verdict = "Rejected";
+            continue;
+        }
+        if compare(&expected, &out.stdout) {
+            results.push(TestResult {
+                name: name.clone(),
+                status: "AC".into(),
+                time_ms: out.elapsed_ms,
+                message: "Test passed successfully".into(),
+            });
+        } else {
+            results.push(TestResult {
+                name: name.clone(),
+                status: "WA".into(),
+                time_ms: out.elapsed_ms,
+                message: format!(
+                    "Expected: '{}', Got: '{}'",
+                    expected.trim(),
+                    out.stdout.trim()
+                ),
+            });
+            verdict = "Rejected";
+        }
+    }
+
+    Ok(ExecutionResult {
+        verdict: verdict.into(),
+        tests: results,
+        ..Default::default()
+    })
 }
 
-fn run_code(job: &Job, input_file: &Path) -> Result<String> {
-    let input_content = fs::read_to_string(input_file)?;
-
-    match job.language.as_str() {
-        "python" => run_python(&job.submission_dir, &input_content),
-        "cpp" => run_cpp(&job.submission_dir, &input_content),
-        "c" => run_c(&job.submission_dir, &input_content),
-        "java" => run_java(&job.submission_dir, &input_content),
-        "kotlin" => run_kotlin(&job.submission_dir, &input_content),
-        "scala" => run_scala(&job.submission_dir, &input_content),
-        "go" => run_go(&job.submission_dir, &input_content),
-        "rust" => run_rust(&job.submission_dir, &input_content),
-        "swift" => run_swift(&job.submission_dir, &input_content),
-        "ruby" => run_ruby(&job.submission_dir, &input_content),
-        "javascript" => run_javascript(&job.submission_dir, &input_content),
-        "typescript" => run_typescript(&job.submission_dir, &input_content),
-        "bash" | "sh" => run_bash(&job.submission_dir, &input_content),
-        "sql" => run_sql(&job.submission_dir, &input_content),
-        _ => Err(anyhow!("Unsupported language: {}", job.language)),
-    }
+fn main() -> Result<()> {
+    let mut raw = String::new();
+    std::io::stdin().read_to_string(&mut raw)?;
+    let job: Job = serde_json::from_str(&raw).context("invalid job JSON")?;
+    // Only the submission id and language go to the log; submission contents do not.
+    eprintln!(
+        "executor: id={} lang={} mode={}",
+        job.submission_id, job.language, job.mode
+    );
+    let result = execute(&job)?;
+    println!("{}", serde_json::to_string(&result)?);
+    Ok(())
 }
 
-fn run_python(submission_dir: &str, input: &str) -> Result<String> {
-    let main_py = Path::new(submission_dir).join("Main.py");
-    if !main_py.exists() {
-        return Err(anyhow!("Main.py not found"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_public_finds_both_layouts() {
+        let root = std::env::temp_dir().join("cq-resolve-public-test");
+        std::fs::remove_dir_all(&root).ok();
+
+        // Standard layout: <bundle>/public
+        let plain = root.join("plain").join("v1");
+        std::fs::create_dir_all(plain.join("public")).unwrap();
+        assert_eq!(resolve_public(&plain), Some(plain.join("public")));
+
+        // SQL layout: <bundle>/sql/public
+        let sql = root.join("sql").join("v1");
+        std::fs::create_dir_all(sql.join("sql").join("public")).unwrap();
+        assert_eq!(resolve_public(&sql), Some(sql.join("sql").join("public")));
+
+        // Neither.
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(resolve_public(&empty), None);
+
+        std::fs::remove_dir_all(&root).ok();
     }
 
-    let output = Command::new("/opt/homebrew/bin/python3")
-        .arg(&main_py)
-        .current_dir(submission_dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-
-    output.stdin.as_ref().unwrap().write_all(input.as_bytes())?;
-
-    let output = output.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(anyhow!("Python execution failed: {}", String::from_utf8_lossy(&output.stderr)))
-    }
-}
-
-fn run_cpp(submission_dir: &str, input: &str) -> Result<String> {
-    let main_cpp = Path::new(submission_dir).join("Main.cpp");
-    if !main_cpp.exists() {
-        return Err(anyhow!("Main.cpp not found"));
+    #[test]
+    fn sql_spec_uses_a_database_not_a_stub() {
+        let spec = lang_spec("sql").unwrap();
+        assert!(spec.sql, "sql must be flagged as sql");
+        // The old executor returned the query text as its own output and accepted it.
+        assert!(spec.cmd.contains("sqlite3"), "sql must actually execute");
+        assert!(spec.cmd.contains("Main.sql"));
     }
 
-    // Compile
-    let exe_path = Path::new(submission_dir).join("main");
-    let compile_output = Command::new("g++")
-        .args(&["-o", exe_path.to_str().unwrap(), main_cpp.to_str().unwrap()])
-        .output()?;
-
-    if !compile_output.status.success() {
-        return Err(anyhow!("Compilation failed: {}", String::from_utf8_lossy(&compile_output.stderr)));
+    #[test]
+    fn every_advertised_language_has_a_spec() {
+        for lang in [
+            "python",
+            "cpp",
+            "c",
+            "java",
+            "kotlin",
+            "scala",
+            "go",
+            "rust",
+            "swift",
+            "ruby",
+            "javascript",
+            "typescript",
+            "bash",
+            "sh",
+            "sql",
+        ] {
+            assert!(lang_spec(lang).is_some(), "missing spec for {lang}");
+        }
+        assert!(lang_spec("cobol").is_none());
     }
 
-    // Run
-    let output = Command::new(&exe_path)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-
-    output.stdin.as_ref().unwrap().write_all(input.as_bytes())?;
-
-    let output = output.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(anyhow!("C++ execution failed: {}", String::from_utf8_lossy(&output.stderr)))
-    }
-}
-
-fn run_c(submission_dir: &str, input: &str) -> Result<String> {
-    let main_c = Path::new(submission_dir).join("Main.cpp"); // Using .cpp for C files too for simplicity
-    if !main_c.exists() {
-        return Err(anyhow!("Main.c not found"));
+    #[test]
+    fn c_and_cpp_use_their_own_source_files() {
+        // Regression: C used to read Main.cpp and then invoke gcc.
+        assert_eq!(lang_spec("c").unwrap().source, "Main.c");
+        assert_eq!(lang_spec("cpp").unwrap().source, "Main.cpp");
+        assert!(lang_spec("c").unwrap().cmd.contains("Main.c"));
+        assert!(!lang_spec("c").unwrap().cmd.contains("Main.cpp"));
     }
 
-    // Compile
-    let exe_path = Path::new(submission_dir).join("main");
-    let compile_output = Command::new("gcc")
-        .args(&["-o", exe_path.to_str().unwrap(), main_c.to_str().unwrap()])
-        .output()?;
-
-    if !compile_output.status.success() {
-        return Err(anyhow!("Compilation failed: {}", String::from_utf8_lossy(&compile_output.stderr)));
+    #[test]
+    fn compare_ignores_surrounding_whitespace_only() {
+        assert!(compare("1 2 3\n", "1 2 3"));
+        assert!(compare("accepted", "  accepted  \n"));
+        assert!(!compare("1 2 3", "1  2 3"));
+        assert!(!compare("1 2 3", "1 2"));
     }
 
-    // Run
-    let output = Command::new(&exe_path)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-
-    output.stdin.as_ref().unwrap().write_all(input.as_bytes())?;
-
-    let output = output.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(anyhow!("C execution failed: {}", String::from_utf8_lossy(&output.stderr)))
-    }
-}
-
-fn run_java(submission_dir: &str, input: &str) -> Result<String> {
-    let main_java = Path::new(submission_dir).join("Main.java");
-    if !main_java.exists() {
-        return Err(anyhow!("Main.java not found"));
-    }
-
-    // Compile
-    let compile_output = Command::new("javac")
-        .arg(main_java.to_str().unwrap())
-        .current_dir(submission_dir)
-        .output()?;
-
-    if !compile_output.status.success() {
-        return Err(anyhow!("Compilation failed: {}", String::from_utf8_lossy(&compile_output.stderr)));
+    #[test]
+    fn docker_argv_locks_down_the_sandbox() {
+        let argv = docker_argv(
+            "docker",
+            "ceesarcode/sandbox:latest",
+            "ceesarcode-runtime",
+            "/runtime/abc",
+            256,
+            "cq-abc-0",
+            "python3 Main.py",
+        );
+        let joined = argv.join(" ");
+        assert!(joined.contains("--network=none"), "no network isolation");
+        assert!(joined.contains("--read-only"), "rootfs must be read-only");
+        assert!(
+            joined.contains("--cap-drop=ALL"),
+            "capabilities must be dropped"
+        );
+        assert!(joined.contains("--security-opt=no-new-privileges"));
+        assert!(joined.contains("--memory=256m"));
+        assert!(joined.contains("--pids-limit=128"));
+        assert!(joined.contains("-v ceesarcode-runtime:/runtime"));
+        assert!(joined.contains("-w /runtime/abc"));
+        assert!(joined.ends_with("python3 Main.py"));
     }
 
-    // Run
-    let output = Command::new("java")
-        .arg("Main")
-        .current_dir(submission_dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-
-    output.stdin.as_ref().unwrap().write_all(input.as_bytes())?;
-
-    let output = output.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(anyhow!("Java execution failed: {}", String::from_utf8_lossy(&output.stderr)))
-    }
-}
-
-fn run_bash(submission_dir: &str, input: &str) -> Result<String> {
-    let script_sh = Path::new(submission_dir).join("script.sh");
-    if !script_sh.exists() {
-        return Err(anyhow!("script.sh not found"));
+    #[test]
+    fn container_name_rejects_injection() {
+        let name = container_name_for("a b; --privileged", 3);
+        assert_eq!(name, "cq-ab--privileged-3");
+        assert!(!name.contains(';'));
+        assert!(!name.contains(' '));
     }
 
-    // Make the script executable
-    let chmod_output = Command::new("chmod")
-        .args(&["+x", script_sh.to_str().unwrap()])
-        .output()?;
+    #[test]
+    fn validate_rejects_traversal_out_of_runtime() {
+        let tmp = std::env::temp_dir();
+        let runtime = tmp.join("cq-runtime-test");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let runtime_str = runtime.to_string_lossy().to_string();
 
-    if !chmod_output.status.success() {
-        return Err(anyhow!("Failed to make script executable: {}", String::from_utf8_lossy(&chmod_output.stderr)));
+        let ok = runtime.join("sub-1");
+        std::fs::create_dir_all(&ok).unwrap();
+        assert!(validate_under_runtime(&ok.to_string_lossy(), &runtime_str).is_ok());
+
+        let escaped = format!("{runtime_str}/../etc");
+        assert!(
+            validate_under_runtime(&escaped, &runtime_str).is_err(),
+            "traversal must be rejected"
+        );
+
+        std::fs::remove_dir_all(&runtime).ok();
     }
 
-    // Run the script
-    let output = Command::new(script_sh.to_str().unwrap())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-
-    output.stdin.as_ref().unwrap().write_all(input.as_bytes())?;
-
-    let output = output.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(anyhow!("Bash execution failed: {}", String::from_utf8_lossy(&output.stderr)))
+    #[test]
+    fn read_capped_truncates_but_drains() {
+        let big = "x".repeat(MAX_OUTPUT_BYTES * 2);
+        let out = read_capped(big.as_bytes());
+        assert_eq!(out.len(), MAX_OUTPUT_BYTES);
     }
 }
-
-fn run_sql(submission_dir: &str, _input: &str) -> Result<String> {
-    let code_txt = Path::new(submission_dir).join("code.txt");
-
-    let content = fs::read_to_string(&code_txt)
-        .map_err(|e| anyhow!("Failed to read code.txt: {}", e))?;
-
-    let sql_query = content.trim().to_string();
-
-    // For demo purposes, validate basic SQL structure
-    let query_upper = sql_query.to_uppercase();
-
-    if query_upper.starts_with("SELECT") {
-        Ok(sql_query)
-    } else {
-        Err(anyhow!("Only SELECT queries are supported in demo mode"))
-    }
-}
-
-fn run_kotlin(submission_dir: &str, input: &str) -> Result<String> {
-    let main_kt = Path::new(submission_dir).join("Main.kt");
-    if !main_kt.exists() {
-        return Err(anyhow!("Main.kt not found"));
-    }
-
-    // Check if kotlinc is available
-    if Command::new("which").arg("kotlinc").output().is_err() {
-        return Err(anyhow!("Kotlin compiler (kotlinc) is not installed. Please install Kotlin to run Kotlin code."));
-    }
-
-    // Compile
-    let compile_output = Command::new("kotlinc")
-        .args(&[main_kt.to_str().unwrap(), "-include-runtime", "-d", "Main.jar"])
-        .current_dir(submission_dir)
-        .output();
-
-    let compile_output = match compile_output {
-        std::result::Result::Ok(output) => output,
-        std::result::Result::Err(e) => return Err(anyhow!("Failed to run Kotlin compiler: {}. Please ensure Kotlin is properly installed.", e)),
-    };
-
-    if !compile_output.status.success() {
-        return Err(anyhow!("Kotlin compilation failed: {}", String::from_utf8_lossy(&compile_output.stderr)));
-    }
-
-    // Run
-    let mut child = Command::new("java")
-        .args(&["-jar", "Main.jar"])
-        .current_dir(submission_dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn();
-
-    let mut child = match child {
-        std::result::Result::Ok(child) => child,
-        std::result::Result::Err(e) => return Err(anyhow!("Failed to run Kotlin: {}. Please ensure Java is properly installed.", e)),
-    };
-
-    child.stdin.as_mut().unwrap().write_all(input.as_bytes())?;
-
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(anyhow!("Kotlin execution failed: {}", String::from_utf8_lossy(&output.stderr)))
-    }
-}
-
-fn run_scala(submission_dir: &str, input: &str) -> Result<String> {
-    let main_scala = Path::new(submission_dir).join("Main.scala");
-    if !main_scala.exists() {
-        return Err(anyhow!("Main.scala not found"));
-    }
-
-    // Check if scala is available
-    if Command::new("which").arg("scala").output().is_err() {
-        return Err(anyhow!("Scala runtime (scala) is not installed. Please install Scala to run Scala code."));
-    }
-
-    // Run directly with Scala 3 (no separate compilation needed)
-    let mut child = Command::new("scala")
-        .args(&["run", "Main.scala"])
-        .current_dir(submission_dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn();
-
-    let mut child = match child {
-        std::result::Result::Ok(child) => child,
-        std::result::Result::Err(e) => return Err(anyhow!("Failed to run Scala: {}. Please ensure Scala is properly installed.", e)),
-    };
-
-    child.stdin.as_mut().unwrap().write_all(input.as_bytes())?;
-
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(anyhow!("Scala execution failed: {}", String::from_utf8_lossy(&output.stderr)))
-    }
-}
-
-fn run_go(submission_dir: &str, input: &str) -> Result<String> {
-    let main_go = Path::new(submission_dir).join("main.go");
-    if !main_go.exists() {
-        return Err(anyhow!("main.go not found"));
-    }
-
-    // Run directly (Go can run without explicit compilation)
-    let mut child = Command::new("go")
-        .args(&["run", "main.go"])
-        .current_dir(submission_dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-
-    child.stdin.as_mut().unwrap().write_all(input.as_bytes())?;
-
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(anyhow!("Go execution failed: {}", String::from_utf8_lossy(&output.stderr)))
-    }
-}
-
-fn run_rust(submission_dir: &str, input: &str) -> Result<String> {
-    let main_rs = Path::new(submission_dir).join("main.rs");
-    if !main_rs.exists() {
-        return Err(anyhow!("main.rs not found"));
-    }
-
-    // Compile
-    let exe_path = Path::new(submission_dir).join("main");
-    let compile_output = Command::new("rustc")
-        .args(&["-o", exe_path.to_str().unwrap(), main_rs.to_str().unwrap()])
-        .output()?;
-
-    if !compile_output.status.success() {
-        return Err(anyhow!("Rust compilation failed: {}", String::from_utf8_lossy(&compile_output.stderr)));
-    }
-
-    // Run
-    let mut child = Command::new(&exe_path)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-
-    child.stdin.as_mut().unwrap().write_all(input.as_bytes())?;
-
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(anyhow!("Rust execution failed: {}", String::from_utf8_lossy(&output.stderr)))
-    }
-}
-
-fn run_swift(submission_dir: &str, input: &str) -> Result<String> {
-    let main_swift = Path::new(submission_dir).join("main.swift");
-    if !main_swift.exists() {
-        return Err(anyhow!("main.swift not found"));
-    }
-
-    // Run directly (Swift can run without explicit compilation)
-    let mut child = Command::new("swift")
-        .arg(main_swift.to_str().unwrap())
-        .current_dir(submission_dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-
-    child.stdin.as_mut().unwrap().write_all(input.as_bytes())?;
-
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(anyhow!("Swift execution failed: {}", String::from_utf8_lossy(&output.stderr)))
-    }
-}
-
-fn run_ruby(submission_dir: &str, input: &str) -> Result<String> {
-    let main_rb = Path::new(submission_dir).join("main.rb");
-    if !main_rb.exists() {
-        return Err(anyhow!("main.rb not found"));
-    }
-
-    let mut child = Command::new("ruby")
-        .arg(&main_rb)
-        .current_dir(submission_dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-
-    child.stdin.as_mut().unwrap().write_all(input.as_bytes())?;
-
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(anyhow!("Ruby execution failed: {}", String::from_utf8_lossy(&output.stderr)))
-    }
-}
-
-fn run_javascript(submission_dir: &str, input: &str) -> Result<String> {
-    let main_js = Path::new(submission_dir).join("main.js");
-    if !main_js.exists() {
-        return Err(anyhow!("main.js not found"));
-    }
-
-    let mut child = Command::new("node")
-        .arg(&main_js)
-        .current_dir(submission_dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-
-    child.stdin.as_mut().unwrap().write_all(input.as_bytes())?;
-
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(anyhow!("JavaScript execution failed: {}", String::from_utf8_lossy(&output.stderr)))
-    }
-}
-
-fn run_typescript(submission_dir: &str, input: &str) -> Result<String> {
-    let main_ts = Path::new(submission_dir).join("main.ts");
-    if !main_ts.exists() {
-        return Err(anyhow!("main.ts not found"));
-    }
-
-    // Check if tsc is available
-    if Command::new("which").arg("tsc").output().is_err() {
-        return Err(anyhow!("TypeScript compiler (tsc) is not installed. Please install TypeScript: npm install -g typescript"));
-    }
-
-    // Create a minimal tsconfig.json that works without @types/node
-    let tsconfig_content = r#"{
-  "compilerOptions": {
-    "target": "ES2018",
-    "lib": ["ES2018"],
-    "module": "commonjs",
-    "skipLibCheck": true,
-    "noImplicitAny": false,
-    "strict": false,
-    "noEmitOnError": false,
-    "noImplicitReturns": false,
-    "noUnusedLocals": false,
-    "noUnusedParameters": false
-  },
-  "typeAcquisition": {
-    "enable": false
-  }
-}"#;
-    
-    let tsconfig_path = Path::new(submission_dir).join("tsconfig.json");
-    fs::write(&tsconfig_path, tsconfig_content)?;
-
-    // Also create a simple .d.ts file for basic Node.js globals
-    let types_content = r#"declare var process: any;
-declare var console: any;
-declare var require: any;
-declare var Buffer: any;
-declare var global: any;
-declare var __dirname: string;
-declare var __filename: string;
-"#;
-    
-    let types_path = Path::new(submission_dir).join("globals.d.ts");
-    fs::write(&types_path, types_content)?;
-
-    // Compile TypeScript to JavaScript
-    let compile_output = Command::new("tsc")
-        .args(&["--allowJs", "--checkJs", "false"])
-        .current_dir(submission_dir)
-        .output();
-
-    let compile_output = match compile_output {
-        std::result::Result::Ok(output) => output,
-        std::result::Result::Err(e) => return Err(anyhow!("Failed to run TypeScript compiler: {}. Please ensure TypeScript is installed: npm install -g typescript", e)),
-    };
-
-    if !compile_output.status.success() {
-        let stderr = String::from_utf8_lossy(&compile_output.stderr);
-        let stdout = String::from_utf8_lossy(&compile_output.stdout);
-        return Err(anyhow!("TypeScript compilation failed: {} {}", stderr, stdout));
-    }
-
-    // Run the compiled JavaScript
-    let main_js = Path::new(submission_dir).join("main.js");
-    if !main_js.exists() {
-        return Err(anyhow!("TypeScript compilation did not produce main.js"));
-    }
-
-    let mut child = Command::new("node")
-        .arg(&main_js)
-        .current_dir(submission_dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-
-    child.stdin.as_mut().unwrap().write_all(input.as_bytes())?;
-
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        Err(anyhow!("TypeScript execution failed: {}", String::from_utf8_lossy(&output.stderr)))
-    }
-}
-

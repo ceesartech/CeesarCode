@@ -1,21 +1,27 @@
 # CeesarCode — Unified Multi-Language Coding Judge
 
-> An end-to-end, LeetCode/CodeSignal-style coding judge you can run locally or in production (Docker or Firecracker). Features AI-powered question generation, pair programming assistant, and comprehensive web research.
+> An end-to-end, LeetCode/CodeSignal-style coding judge you can run locally or in production. Every submission runs in a throwaway Docker sandbox. Features AI-powered question generation, pair programming assistant, and comprehensive web research.
 
 ## 🚀 Quick Start
 
+Requires **Docker only**. Nothing else needs to be installed on the host.
+
 ```bash
-# Development mode
-./scripts/start-dev.sh
-
-# Gamma (pre-production) mode
-./scripts/build-gamma.sh && ./scripts/start-gamma.sh
-
-# Production mode
-./scripts/build-prod.sh && ./scripts/start-prod.sh
+git clone https://github.com/ceesartech/CeesarCode.git
+cd CeesarCode
+make start
 ```
 
-Visit `http://localhost:5173` (dev) or `http://localhost:8080` (prod/gamma)
+Open `http://localhost:8080`.
+
+`make start` builds the language sandbox image, then starts the stack. It is published to
+`127.0.0.1` only, so it is not reachable from the network.
+
+Other commands: `make stop`, `make logs`, `make test`, `make verify-sandbox`.
+
+Every submission compiles and runs inside a throwaway container with no network, a
+read-only root filesystem, a memory cap, and a wall-clock timeout. See
+**[docs/SANDBOX.md](./docs/SANDBOX.md)** for the isolation model and its limits.
 
 ## 🌟 What's New
 
@@ -68,7 +74,7 @@ A pre-production environment for testing:
 - **🤖 AI Question Generator** - Generate unique interview questions with web research
 - **🌐 Comprehensive Web Search** - 12 concurrent searches for detailed position information
 - **💻 Multi-Language Support** - 14+ programming languages
-- **🎯 Real Code Execution** - Actual compilation and execution in sandboxed environments
+- **🎯 Real Code Execution** - Actual compilation and execution in a throwaway Docker container per submission (no network, read-only filesystem, memory and time caps)
 - **📝 Custom Problem Creation** - Create your own problems via UI
 - **📊 Test Case Management** - View, edit, and manage test cases
 - **📁 File Upload System** - Upload datasets for ML/Data Science
@@ -100,18 +106,20 @@ A pre-production environment for testing:
           ▼                           ▼
 ┌─────────────────┐         ┌─────────────────┐
 │  Executor (Rust)│         │  AI Providers   │
-│  Docker/FC      │         │  Gemini/OpenAI  │
+│  Docker sandbox │         │  Gemini/OpenAI  │
 └─────────────────┘         │  Claude         │
                             └─────────────────┘
 ```
 
-## 🔧 Three-Environment Model
+## 🔧 Environments
+
+One Docker Compose stack, started with `make start`. The port is published to `127.0.0.1`
+only. Point `CQ_PUBLISH` at another interface if you deliberately need remote access.
 
 | Environment | Purpose | Start Command |
 |------------|---------|---------------|
-| **Dev** | Local development | `./scripts/start-dev.sh` |
-| **Gamma** | Pre-production testing | `./scripts/start-gamma.sh` |
-| **Prod** | Production | `./scripts/start-prod.sh` |
+| **Local / prod** | Everything | `make start` |
+| **Dev (hot reload)** | Frontend iteration | `cd src/frontend && npm run dev` |
 
 ## 🛠️ Tech Stack
 
