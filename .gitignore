@@ -287,6 +287,11 @@ wheels/
 # Development artifacts
 /frontend/test.json
 
+# Interview runtime state: sessions, events and frozen artifacts are created by the
+# running server and must never be committed. Tracks, templates and private fixtures
+# under data/interviews/ ARE committed.
+data/interviews/sessions/
+
 # Keep sample-questions.json as it's documentation/example
 # Keep core infrastructure files
 !/config/Dockerfile

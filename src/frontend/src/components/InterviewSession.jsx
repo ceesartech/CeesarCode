@@ -1,4 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react'
+import Editor from '@monaco-editor/react'
+import katex from 'katex'
+import 'katex/dist/katex.min.css'
 import {
   fetchTracks,
   createInterview,
@@ -58,6 +61,17 @@ function formatSeconds(totalSeconds) {
   return `${pad(minutes)}:${pad(seconds)}`
 }
 
+// Same language mapping the practice editor uses, so syntax highlighting matches.
+function monacoLanguage(language) {
+  const map = {
+    python: 'python', cpp: 'cpp', c: 'c', java: 'java', kotlin: 'kotlin',
+    scala: 'scala', go: 'go', rust: 'rust', swift: 'swift', ruby: 'ruby',
+    javascript: 'javascript', typescript: 'typescript', bash: 'shell',
+    sh: 'shell', sql: 'sql'
+  }
+  return map[language] || 'plaintext'
+}
+
 function defaultFileName(language) {
   if (language === 'cpp') {
     return 'Main.cpp'
@@ -78,19 +92,46 @@ function buildInitialDraft(round) {
   return { fileName, code, notes, language, reviewComments, sections }
 }
 
-// A ```math fenced block is rendered as preformatted text. This is deliberate: it is
-// fully offline, and no typesetting library is pulled in from a CDN.
+// Typeset math with KaTeX, which is bundled locally. Nothing is fetched from a CDN, so
+// this works in a network-isolated interview.
+function MathBlock({ tex, theme }) {
+  const ref = useRef(null)
+  useEffect(() => {
+    if (!ref.current) return
+    try {
+      katex.render(tex, ref.current, { throwOnError: false, displayMode: true })
+    } catch (err) {
+      if (ref.current) ref.current.textContent = tex
+    }
+  }, [tex])
+  return (
+    <div
+      ref={ref}
+      style={{
+        margin: '8px 0',
+        padding: '8px',
+        borderRadius: '4px',
+        backgroundColor: theme.codeBackground,
+        color: theme.text,
+        overflowX: 'auto',
+        fontSize: '14px'
+      }}
+    />
+  )
+}
+
+// A ```math fenced block is typeset; other fenced blocks stay as code.
 function splitMathBlocks(text) {
   const parts = []
   const source = typeof text === 'string' ? text : ''
-  const fence = /```(?:math)?\n([\s\S]*?)```/g
+  const fence = /```(math)?\n([\s\S]*?)```/g
   let last = 0
   let match = fence.exec(source)
   while (match) {
     if (match.index > last) {
       parts.push({ kind: 'text', value: source.slice(last, match.index) })
     }
-    parts.push({ kind: 'math', value: match[1] })
+    parts.push({ kind: match[1] ? 'math' : 'code', value: match[2] })
     last = fence.lastIndex
     match = fence.exec(source)
   }
@@ -142,6 +183,8 @@ export default function InterviewSession({ isDarkMode }) {
   const [ratingsByRound, setRatingsByRound] = useState({})
   const [assistantByRound, setAssistantByRound] = useState({})
   const [assistantInput, setAssistantInput] = useState('')
+  // The code editor is the default; the plain scratchpad stays available as a fallback.
+  const [useScratchpad, setUseScratchpad] = useState(false)
 
   const [report, setReport] = useState(null)
   const [showReport, setShowReport] = useState(false)
@@ -849,8 +892,10 @@ export default function InterviewSession({ isDarkMode }) {
             }}>
               {splitMathBlocks(round.statement).map((part, idx) => (
                 part.kind === 'math' ? (
+                  <MathBlock key={`stmt-math-${round.id}-${idx}`} tex={part.value} theme={theme} />
+                ) : part.kind === 'code' ? (
                   <pre
-                    key={`stmt-math-${round.id}-${idx}`}
+                    key={`stmt-code-${round.id}-${idx}`}
                     style={{
                       margin: '8px 0',
                       padding: '8px',
@@ -1033,23 +1078,75 @@ export default function InterviewSession({ isDarkMode }) {
 
             {isCodeOrModeling && (
               <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', fontSize: '12px', color: theme.textSecondary }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', fontSize: '12px', color: theme.textSecondary, flexWrap: 'wrap', gap: '8px' }}>
                   <span>Language: <strong style={{ color: theme.text }}>{draft.language}</strong></span>
                   <span>File: <strong style={{ color: theme.text }}>{draft.fileName}</strong></span>
+                  <div style={{ display: 'flex', gap: '4px' }}>
+                    <button
+                      type="button"
+                      onClick={() => setUseScratchpad(false)}
+                      style={{
+                        ...buttonStyle(useScratchpad ? 'secondary' : 'primary', false),
+                        padding: '4px 10px',
+                        fontSize: '11px'
+                      }}
+                    >
+                      Editor
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setUseScratchpad(true)}
+                      style={{
+                        ...buttonStyle(useScratchpad ? 'primary' : 'secondary', false),
+                        padding: '4px 10px',
+                        fontSize: '11px'
+                      }}
+                    >
+                      Scratchpad
+                    </button>
+                  </div>
                 </div>
-                <textarea
-                  value={draft.code}
-                  onChange={(e) => updateDraftField(round.id, 'code', e.target.value, round)}
-                  rows={14}
-                  placeholder={`Write your ${draft.language} solution in ${draft.fileName}...`}
-                  style={{
-                    ...inputStyle,
-                    fontFamily: '"SF Mono", Monaco, Consolas, monospace',
-                    backgroundColor: theme.codeBackground,
-                    lineHeight: '1.5',
-                    resize: 'vertical'
-                  }}
-                />
+                {useScratchpad ? (
+                  <textarea
+                    value={draft.code}
+                    onChange={(e) => updateDraftField(round.id, 'code', e.target.value, round)}
+                    rows={14}
+                    placeholder={`Write your ${draft.language} solution in ${draft.fileName}...`}
+                    style={{
+                      ...inputStyle,
+                      fontFamily: '"SF Mono", Monaco, Consolas, monospace',
+                      backgroundColor: theme.codeBackground,
+                      lineHeight: '1.5',
+                      resize: 'vertical'
+                    }}
+                  />
+                ) : (
+                  <div style={{ border: `1px solid ${theme.border}`, borderRadius: '6px', overflow: 'hidden' }}>
+                    <Editor
+                      height="420px"
+                      language={monacoLanguage(draft.language)}
+                      value={draft.code}
+                      onChange={(value) => updateDraftField(round.id, 'code', value || '', round)}
+                      theme={isDarkMode ? 'vs-dark' : 'light'}
+                      options={{
+                        minimap: { enabled: false },
+                        fontSize: 14,
+                        lineNumbers: 'on',
+                        scrollBeyondLastLine: false,
+                        automaticLayout: true,
+                        tabSize: 2,
+                        wordWrap: 'on',
+                        fontFamily: '"SF Mono", Monaco, "Cascadia Code", Consolas, monospace',
+                        lineHeight: 24,
+                        padding: { top: 12, bottom: 12 },
+                        readOnly: false,
+                        quickSuggestions: true,
+                        renderLineHighlight: 'all',
+                        contextmenu: true
+                      }}
+                    />
+                  </div>
+                )}
               </div>
             )}
 
