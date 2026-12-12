@@ -1,0 +1,13 @@
+{
+  "id": "quant-dev",
+  "title": "Quant Development",
+  "description": "Evaluates low-latency C++ systems coding, performance debugging, numerical stability, trading architecture, and AI-assisted systems work.",
+  "rounds": [
+    "quant-dev-low-latency",
+    "quant-dev-debugging-review",
+    "quant-dev-numerical-foundations",
+    "quant-dev-trading-design",
+    "quant-dev-ai-assisted-change",
+    "quant-dev-behavioral"
+  ]
+}

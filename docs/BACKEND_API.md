@@ -8,6 +8,7 @@ The CeesarCode backend is a Go-based REST API server that handles problem manage
 
 - [Architecture](#architecture)
 - [API Endpoints](#api-endpoints)
+- [Interview Mode](#interview-mode)
 - [Request/Response Formats](#requestresponse-formats)
 - [Code Execution](#code-execution)
 - [Problem Management](#problem-management)
@@ -269,6 +270,480 @@ Cleans AI-generated problems.
 
 #### `POST /api/problems/clear`
 Clears all problems (use with caution).
+
+---
+
+## Interview Mode
+
+Interview mode runs a timed, server-owned session over the same sandbox and judge that
+practice mode uses. The server owns the clock, the round snapshots, the frozen artifacts,
+and the report; the client owns only the draft it sends. Private fixtures live under
+`data/interviews/private/`, outside `data/problems`, so the practice problem API can never
+list or serve them. Judge output is redacted before it leaves the backend: a verdict
+carries per-test name, status, and time only, and the executor `message` field (which can
+contain the expected output) is dropped. The whole module is built for one supervised
+candidate on a local, single-operator instance: one global mutex serializes every session
+read and write, and there is no authentication, tenancy, or candidate-to-operator split.
+
+Storage layout, rooted at `CQ_INTERVIEW_DIR`:
+
+```
+data/interviews/
+├── tracks/<track>.json          # ordered round ids for one track
+├── templates/<template>.json    # round definition, copied into each new session
+├── private/swe-unaided-coding/v1/public/ # private .in and .out fixtures, never served
+└── sessions/<sessionId>/
+    ├── session.json             # the durable snapshot
+    ├── events.jsonl             # append-only audit trail
+    └── rounds/<roundId>/artifact/  # frozen files plus notes.md
+```
+
+### Endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/v1/interviews/tracks` | Lists tracks with their rounds and total minutes. |
+| `POST` | `/api/v1/interviews` | Creates a session and snapshots the track's rounds into it. |
+| `GET` | `/api/v1/interviews/{id}` | Returns the session with `remainingSeconds` recomputed. |
+| `POST` | `/api/v1/interviews/{id}/rounds/{rid}/start` | Opens a round and stamps the server-owned deadline. |
+| `POST` | `/api/v1/interviews/{id}/rounds/{rid}/draft` | Saves the candidate's latest draft for a round. |
+| `POST` | `/api/v1/interviews/{id}/rounds/{rid}/run` | Runs the draft in the sandbox and returns stdout, stderr, and a coarse verdict. |
+| `POST` | `/api/v1/interviews/{id}/rounds/{rid}/finish` | Freezes the latest draft, archives it, and judges it. |
+| `POST` | `/api/v1/interviews/{id}/ratings` | Records the interviewer's 0-4 dimensions for one round. |
+| `GET` | `/api/v1/interviews/{id}/report` | Builds the weighted report from stored evidence. |
+| `POST` | `/api/v1/interviews/{id}/publish` | Marks the session published and returns the report. |
+
+`GET /api/v1/interviews/tracks` returns `{"tracks": [{id, title, description,
+totalMinutes, rounds: [{id, title, primitive, durationMinutes, weight, aiPolicy,
+language}]}]}`, with tracks sorted by id. Round `statement`, `rubric`, `problemId`,
+`privateFixture`, and `evaluator` are only revealed once a session exists.
+
+### Request and Response Examples
+
+All bodies are JSON. The create example shows a full session with one round; later
+examples show only the part of the response that the call changes, because every call
+that returns `session` returns the same shape.
+
+#### `POST /api/v1/interviews`
+
+**Request**:
+```json
+{
+  "track": "swe",
+  "candidateLabel": "candidate-07"
+}
+```
+
+**Response** (`201 Created`):
+```json
+{
+  "session": {
+    "id": "0f4c1c0a-5b9e-4f3e-9d1a-2b6f0c7a1d33",
+    "track": "swe",
+    "trackTitle": "Software Engineering",
+    "candidateLabel": "candidate-07",
+    "createdAt": "2025-03-11T09:00:00Z",
+    "status": "active",
+    "rounds": [
+      {
+        "id": "swe-unaided-coding",
+        "title": "Unaided Coding",
+        "primitive": "code",
+        "durationMinutes": 35,
+        "weight": 20,
+        "aiPolicy": "blocked",
+        "language": "python",
+        "statement": "Given a list of closed integer intervals, merge all overlapping or touching intervals and sort the result by start ascending.",
+        "rubric": ["Problem decomposition", "Edge case handling", "Time and space complexity"],
+        "privateFixture": "swe-unaided-coding/v1",
+        "evaluator": "exact",
+        "status": "pending",
+        "remainingSeconds": 0,
+        "draft": {
+          "language": "python",
+          "files": {},
+          "notes": ""
+        },
+        "outcome": 0
+      }
+    ]
+  }
+}
+```
+
+#### `POST /api/v1/interviews/{id}/rounds/{rid}/start`
+
+Request body: `{}`. The response is `{"session": <session>}` with the round opened:
+```json
+{
+  "status": "active",
+  "startedAt": "2025-03-11T09:01:00Z",
+  "deadline": "2025-03-11T09:36:00Z",
+  "remainingSeconds": 2100,
+  "draft": {
+    "language": "python",
+    "files": {},
+    "notes": ""
+  }
+}
+```
+
+#### `POST /api/v1/interviews/{id}/rounds/{rid}/draft`
+
+**Request**:
+```json
+{
+  "language": "python",
+  "files": {
+    "Main.py": "import sys\n\nlines = sys.stdin.read().split()\nprint(lines[0])\n"
+  },
+  "notes": "Merging by sorting on start, then extending the current interval."
+}
+```
+
+The response is `{"session": <session>}` with the round's draft replaced:
+```json
+{
+  "draft": {
+    "language": "python",
+    "files": {
+      "Main.py": "import sys\n\nlines = sys.stdin.read().split()\nprint(lines[0])\n"
+    },
+    "notes": "Merging by sorting on start, then extending the current interval.",
+    "savedAt": "2025-03-11T09:12:40Z"
+  }
+}
+```
+
+#### `POST /api/v1/interviews/{id}/rounds/{rid}/run`
+
+**Request**: the same draft payload as `draft`. The draft is applied and saved before the
+sandbox runs; a request that is rejected with `400` saves nothing.
+
+**Response**:
+```json
+{
+  "result": {
+    "stdout": "3\n1 3\n4 6\n8 10\n",
+    "stderr": "",
+    "verdict": "Accepted"
+  }
+}
+```
+
+`verdict` is coarse: `Accepted` means exit code 0, `Rejected` a non-zero exit, and
+`Time Limit Exceeded` a kill by the timeout. It is not a correctness judgement, and
+stdout is the candidate's own output, never the expected output. `run` stages inputs from
+`data/problems/{problemId}/v1` when the round sets `problemId` and that directory exists,
+and otherwise from the round's private fixture; in both cases only `.in` inputs are
+staged, so expected `.out` files never enter the sandbox.
+
+#### `POST /api/v1/interviews/{id}/rounds/{rid}/finish`
+
+**Request**: the same draft payload as `draft`, or `{}` to freeze what is already saved.
+
+**Response**: `{"session": <session>, "round": <round>}` with the round frozen:
+```json
+{
+  "status": "frozen",
+  "frozenAt": "2025-03-11T09:34:58Z",
+  "artifactHash": "9f2c1b7a4d05c8e61a7f4b3d2c9e0a85b6d1f7c3e2a9b4d8c5e6f7a1b2c3d4e5",
+  "verdict": {
+    "verdict": "Rejected",
+    "passed": 2,
+    "total": 3,
+    "tests": [
+      { "name": "01", "status": "AC", "timeMs": 41 },
+      { "name": "02", "status": "WA", "timeMs": 38 },
+      { "name": "03", "status": "AC", "timeMs": 44 }
+    ]
+  },
+  "outcome": 0.6666666666666666,
+  "remainingSeconds": 0
+}
+```
+
+#### `POST /api/v1/interviews/{id}/ratings`
+
+**Request**:
+```json
+{
+  "roundId": "swe-unaided-coding",
+  "dimensions": {
+    "reasoning": 3,
+    "verification": 2
+  },
+  "notes": "Found the merge invariant unprompted; missed touching intervals until asked."
+}
+```
+
+The response is `{"session": <session>}` with the rating stored on the round:
+```json
+{
+  "rating": {
+    "dimensions": { "reasoning": 3, "verification": 2 },
+    "notes": "Found the merge invariant unprompted; missed touching intervals until asked.",
+    "ratedAt": "2025-03-11T09:41:12Z"
+  }
+}
+```
+
+Only `outcome`, `reasoning`, and `verification` are accepted, each 0 to 4. `outcome` is
+only read for rounds whose `evaluator` is `none`; for executable rounds the automated pass
+fraction replaces it. A later rating replaces the whole object.
+
+#### `GET /api/v1/interviews/{id}/report`
+
+**Response**:
+```json
+{
+  "report": {
+    "sessionId": "0f4c1c0a-5b9e-4f3e-9d1a-2b6f0c7a1d33",
+    "track": "swe",
+    "trackTitle": "Software Engineering",
+    "candidateLabel": "candidate-07",
+    "published": false,
+    "complete": false,
+    "total": 0.6583333333333333,
+    "pending": ["System Design"],
+    "rounds": [
+      {
+        "id": "swe-unaided-coding",
+        "title": "Unaided Coding",
+        "primitive": "code",
+        "weight": 20,
+        "outcome": 0.6666666666666666,
+        "reasoning": 0.75,
+        "verification": 0.5,
+        "roundScore": 0.6583333333333333,
+        "complete": true,
+        "evidence": [
+          "Rejected: 2/3 tests passed",
+          "artifact 9f2c1b7a4d05 frozen at 2025-03-11T09:34:58Z"
+        ],
+        "notes": "Found the merge invariant unprompted; missed touching intervals until asked."
+      },
+      {
+        "id": "swe-system-design",
+        "title": "System Design",
+        "primitive": "design",
+        "weight": 20,
+        "outcome": 0,
+        "reasoning": 0,
+        "verification": 0,
+        "roundScore": 0,
+        "complete": false,
+        "evidence": null
+      }
+    ],
+    "candidateView": {
+      "scores": [
+        { "round": "Unaided Coding", "roundScore": 0.66, "complete": true },
+        { "round": "System Design", "roundScore": 0, "complete": false }
+      ],
+      "priorities": [
+        "Practice unaided coding and aim to raise it above 0.66."
+      ],
+      "complete": false
+    }
+  }
+}
+```
+
+`POST /api/v1/interviews/{id}/publish` returns the same body with `published: true` and
+`publishedAt` stamped on the first call only.
+
+### Data Model
+
+Every field below is either `server`, meaning the backend derives it and a client value
+is ignored, or `client`, meaning the client may send it. Server-owned fields must never be
+trusted from a request or echoed back into a decision.
+
+#### `InterviewSession`
+
+| Field | Type | Meaning | Owner |
+| --- | --- | --- | --- |
+| `id` | string | Server-generated UUID, also the session directory name. | server |
+| `track` | string | Track id chosen at creation, matched against `tracks/*.json`. | client |
+| `trackTitle` | string | Title copied from the track file. | server |
+| `candidateLabel` | string | Free-text label the operator supplied, trimmed. | client |
+| `createdAt` | string | RFC 3339 creation time. | server |
+| `status` | string | `active` or `published`. | server |
+| `publishedAt` | string | RFC 3339 time of the first publish. | server |
+| `rounds` | `[]InterviewRound` | Ordered snapshot of the track's rounds. | server |
+
+#### `InterviewRound`
+
+| Field | Type | Meaning | Owner |
+| --- | --- | --- | --- |
+| `id` | string | Template id, unique inside one session. | server |
+| `title` | string | Round title. | server |
+| `primitive` | string | Free-form label from the template. Shipped values are `code`, `modeling`, `debug`, `review`, `design`, `written`, and `behavioral`; only `code` and `modeling` have an executable step. | server |
+| `durationMinutes` | int | Round length; the deadline is `startedAt` plus this. | server |
+| `weight` | int | Relative weight used by the report total. | server |
+| `aiPolicy` | string | Declared AI policy for the round, for example `blocked`. | server |
+| `language` | string | Default language for the draft. | server |
+| `statement` | string | The prompt shown to the candidate. | server |
+| `rubric` | `[]string` | Human-scoring prompts. | server |
+| `problemId` | string | Optional practice problem used for candidate-triggered runs. | server |
+| `privateFixture` | string | Fixture reference resolved under `private/`, with traversal rejected. Used to judge the frozen artifact, and to stage inputs for `run` when the round has no `problemId`. | server |
+| `evaluator` | string | `none` disables the automated judge. Any other value judges the frozen artifact against the private fixture, which currently means exact string matching in the executor. | server |
+| `status` | string | `pending`, `active`, or `frozen`. | server |
+| `startedAt` | string | RFC 3339 time of the first `start`. | server |
+| `deadline` | string | RFC 3339 `startedAt` plus `durationMinutes`; never moved. | server |
+| `frozenAt` | string | RFC 3339 time the round was frozen. | server |
+| `remainingSeconds` | int64 | Recomputed from `deadline` on every read, floored at 0. | server |
+| `draft` | `InterviewDraft` | Last acknowledged candidate work. | client |
+| `artifactHash` | string | SHA-256 over language, sorted file names, and file contents. | server |
+| `verdict` | `InterviewVerdict` | Redacted judge result, absent until judged. | server |
+| `rating` | `InterviewRating` | Interviewer evidence, absent until rated. | server |
+| `outcome` | float64 | Pass fraction from the judge, set when the round is frozen. | server |
+| `integrityFlags` | `[]string` | Server-recorded anomalies, for example `judge-error`. | server |
+
+#### `InterviewDraft`
+
+| Field | Type | Meaning | Owner |
+| --- | --- | --- | --- |
+| `language` | string | Draft language; an empty value leaves the stored one unchanged. | client |
+| `files` | map[string]string | File name to content. At most 16 files, each at most 1 MiB, and each name must be a base name with no path separator. When present it replaces the whole set. | client |
+| `notes` | string | Free-text notes; an empty value leaves the stored one unchanged. | client |
+| `savedAt` | string | RFC 3339 time of the last write. | server |
+
+#### `InterviewVerdict`
+
+| Field | Type | Meaning | Owner |
+| --- | --- | --- | --- |
+| `verdict` | string | Judge verdict string, for example `Accepted` or `Rejected`. | server |
+| `passed` | int | Tests with status `AC`. | server |
+| `total` | int | Number of tests in the private fixture. | server |
+| `tests` | `[]InterviewTestSummary` | Per-test `{name, status, timeMs}`. Expected and actual output are dropped. | server |
+
+#### `InterviewRating`
+
+| Field | Type | Meaning | Owner |
+| --- | --- | --- | --- |
+| `dimensions` | map[string]int | `outcome`, `reasoning`, `verification`, each 0 to 4. Missing keys count as 0. | client |
+| `notes` | string | Interviewer evidence notes. Never shown in `candidateView`. | client |
+| `ratedAt` | string | RFC 3339 time of the write. | server |
+
+#### `InterviewReport`
+
+Derived on every read from stored state; nothing here is persisted or accepted from a
+client.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `sessionId` | string | Session id. |
+| `track`, `trackTitle` | string | Track identity copied from the session. |
+| `candidateLabel` | string | Label copied from the session. |
+| `published` | bool | True once the session status is `published`. |
+| `publishedAt` | string | First publish time, omitted when unpublished. |
+| `complete` | bool | True when `pending` is empty. |
+| `total` | float64 | Weighted mean of complete rounds only; 0 when nothing is complete. |
+| `pending` | `[]string` | Titles of rounds without enough evidence, omitted when empty. |
+| `rounds` | `[]InterviewReportRound` | One row per round, in track order. |
+| `candidateView` | object | Candidate-safe projection, see below. |
+
+Each `rounds[]` row is `{id, title, primitive, weight, outcome, reasoning,
+verification, roundScore, complete, evidence, notes}`. `outcome`, `reasoning`, and
+`verification` are normalized to 0 to 1, `roundScore` is the weighted round score,
+`evidence` is a list of human-readable strings (`null` when empty), and `notes` is the
+rating note, omitted when empty.
+
+`candidateView` is `{scores: [{round, roundScore, complete}], priorities: []string,
+complete: bool}`. `roundScore` is rounded to two decimals, and `priorities` holds at most
+two sentences naming the weakest complete rounds, or one prompt to finish every round when
+none is complete. It contains no reviewer notes and no fixture names.
+
+### Timing and Idempotency
+
+1. `start` stamps `startedAt` and `deadline` on the first call only. A repeat `start` on an
+   active round returns the session unchanged and never moves the deadline.
+2. `remainingSeconds` is recomputed from the stored `deadline` on every read, clamped at
+   0. Only an `active` round with a deadline reports a positive value; `pending` and
+   `frozen` rounds report 0. A reload or a server restart cannot reset the clock.
+3. The deadline is not self-enforcing. A round past its deadline stays `active` with
+   `remainingSeconds: 0` until `finish` is called, and neither `draft` nor `run` checks the
+   deadline. Enforcement is the operator's job.
+4. `finish` is idempotent. The first call applies the request draft, freezes the round,
+   archives the files and `notes.md` under `sessions/{id}/rounds/{rid}/artifact/`, sets
+   `artifactHash`, judges the frozen artifact, and returns. A second call returns `200`
+   with the same `artifactHash` and `frozenAt` and does not judge again.
+5. `finish` after the deadline still freezes the last saved draft, because there is no
+   deadline check on the path. What gets frozen is the stored draft plus anything in the
+   finish body.
+6. A frozen round rejects further `draft` calls with `409` and further `start` calls with
+   `409`.
+7. `publish` is idempotent: `status` and `publishedAt` are written once, and every call
+   returns the report.
+8. Every session handler holds one global mutex, so a `finish` racing the deadline cannot
+   produce two artifacts.
+
+### Scoring Model
+
+Each round is scored the same way across tracks:
+
+| Dimension | Weight | Source |
+| --- | --- | --- |
+| Outcome | 50% | Automated pass fraction for executable rounds, human `outcome` anchor for `evaluator: none` rounds. |
+| Reasoning | 30% | Human `reasoning` dimension. |
+| Verification | 20% | Human `verification` dimension. |
+
+- Human dimensions are 0 to 4 and are divided by four, so `3` becomes `0.75`.
+- `roundScore = 0.5 * outcome + 0.3 * reasoning + 0.2 * verification`.
+- Executable rounds (`evaluator` other than `none`) take `outcome` from the private judge
+  run as `passed / total`, and are complete only when both a verdict with `total > 0` and a
+  rating exist.
+- Non-executable rounds (`evaluator: none`) take `outcome` from the human `outcome`
+  dimension and are complete once a rating exists.
+- Missing evidence is pending, never zero: the round's title is added to `pending`, its
+  weight is left out of `total`, and `complete` stays false.
+- A judge infrastructure failure appends the `judge-error` integrity flag and leaves the
+  verdict absent, so the round stays pending instead of scoring 0.
+- `total` is `sum(roundScore * weight) / sum(weight)` over complete rounds only.
+
+### Error Codes
+
+Errors always use the shared body shape:
+
+```json
+{ "error": "message" }
+```
+
+| Status | Condition | Example body |
+| --- | --- | --- |
+| `400` | Body is not valid JSON, or exceeds 64 KiB (16 MiB for round commands). | `{"error": "bad request: unexpected EOF"}` |
+| `400` | Track id does not exist. | `{"error": "unknown track: astronaut"}` |
+| `400` | Draft file name is not a base name (path traversal). | `{"error": "invalid file name: ../escape.py"}` |
+| `400` | More than 16 draft files, or one file over 1 MiB. | `{"error": "too many files"}` |
+| `400` | `run` on a round whose `primitive` is neither `code` nor `modeling`. | `{"error": "this round has no executable step"}` |
+| `400` | `run` with no files, or with no resolvable bundle. | `{"error": "no files to run"}` |
+| `400` | Rating dimension is unknown or outside 0 to 4. | `{"error": "dimension out of range (0-4): reasoning"}` |
+| `404` | Session id does not exist, or escapes the interview root. | `{"error": "session not found"}` |
+| `404` | Round id does not exist in the session. | `{"error": "round not found"}` |
+| `404` | Unknown path under `/api/v1/interviews/{id}/`, or unknown round action. | `{"error": "not found"}` |
+| `405` | Wrong method for the path. | `{"error": "GET only"}` |
+| `409` | `draft` on a frozen round. | `{"error": "round is frozen"}` |
+| `409` | `start` on a frozen round. | `{"error": "round is already frozen"}` |
+| `409` | `start` or `finish` on a published session. | `{"error": "session is published"}` |
+| `409` | `run` on a round that is not active. | `{"error": "round is not active"}` |
+| `500` | Session storage, track or template loading, or executor failure. | `{"error": "executor binary not found; set CQ_EXECUTOR"}` |
+
+State checks are not uniform, and the table reflects the code: `draft` accepts a round
+that was never started but rejects a frozen one, `ratings` is accepted in any round state
+including a frozen round and a published session, and `report` is readable at any time.
+
+### Environment Variables
+
+| Variable | Read by | Default | Effect |
+| --- | --- | --- | --- |
+| `CQ_INTERVIEW_DIR` | Backend (`src/backend/interview.go`) | `data/interviews` | Root of `tracks/`, `templates/`, `private/`, and `sessions/`, resolved against the server's working directory. Keep it outside `data/problems` so the practice API cannot list or serve it. |
+| `CQ_SANDBOX_SCOPE` | Executor (`src/executor/src/main.rs`) | `job` | `job` mounts only the current submission directory at `/runtime` through a volume subpath. `volume` (or any other value) mounts the whole runtime volume at `/runtime`. |
+
+`CQ_SANDBOX_SCOPE=volume` is a fallback for engines without volume subpath support. It
+mounts the entire runtime volume, so a submission can read every other submission
+directory that exists on the volume at that moment, and cross-submission isolation is
+lost. Keep the default `job` for interview use.
 
 ---
 

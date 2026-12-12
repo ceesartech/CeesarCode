@@ -1,0 +1,13 @@
+{
+  "id": "quant-research",
+  "title": "Quant Research",
+  "description": "Evaluates probability and statistics rigor, numerical coding, causal alpha modeling, backtest review, and AI-assisted research.",
+  "rounds": [
+    "quant-research-probability-math",
+    "quant-research-unaided-numerical",
+    "quant-research-alpha-modeling",
+    "quant-research-backtest-review",
+    "quant-research-ai-assisted-task",
+    "quant-research-behavioral"
+  ]
+}

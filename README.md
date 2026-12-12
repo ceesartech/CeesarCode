@@ -25,6 +25,16 @@ read-only root filesystem, a memory cap, and a wall-clock timeout. See
 
 ## 🌟 What's New
 
+### Interview Mode
+A timed, server-owned interview session over the same sandbox the judge uses.
+- **Four role tracks**: Software Engineering, Machine Learning Engineering, Quant Research, Quant Development
+- **Server-owned clock**: the deadline is stamped on first start and a reload cannot reset it
+- **Frozen artifacts**: finishing a round freezes the latest saved draft, and a finish after the deadline still freezes the last draft
+- **Private fixtures**: assessment test cases live outside the practice problem API, and judge output is redacted so the candidate never sees expected output
+- **Evidence-based report**: each round scores 50% outcome, 30% reasoning, 20% verification, and missing evidence is reported as pending rather than zero
+
+Open the app and click **Interview Mode**, or see [docs/INTERVIEW-FORMAT.md](docs/INTERVIEW-FORMAT.md) for the design and [docs/BACKEND_API.md](docs/BACKEND_API.md) for the API.
+
 ### AI Pair Programming Agent
 An intelligent coding assistant that helps you:
 - **Write Code**: Get implementation suggestions for algorithms and features

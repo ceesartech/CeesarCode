@@ -5,6 +5,7 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { AgentPanel } from './components/AgentPanel'
+import InterviewSession from './components/InterviewSession'
 
 // ===== SVG Icon Components - Replace emojis with clean icons =====
 const IconPlay = ({ size = 14 }) => (
@@ -1363,6 +1364,7 @@ function AppContent() {
   const [isSubmittingCode, setIsSubmittingCode] = useState(false)
   const [uploadedFiles, setUploadedFiles] = useSafeArrayState([])
   const [isJupyterMode, setIsJupyterMode] = useState(false)
+  const [isInterviewMode, setIsInterviewMode] = useState(false)
   const [jupyterCells, setJupyterCells] = useState([
     { id: 1, code: '', output: '', isRunning: false, hasExecuted: false }
   ])
@@ -4630,6 +4632,49 @@ function AppContent() {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
+  // Interview mode takes over the whole window: the practice UI is not shown, so a
+  // candidate cannot wander into the problem list or the generic AI routes mid-round.
+  if (isInterviewMode) {
+    return (
+      <div style={{
+        minHeight: '100vh',
+        backgroundColor: theme.background,
+        color: theme.text,
+        fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+      }}>
+        <header style={{
+          height: '56px',
+          backgroundColor: theme.background,
+          borderBottom: `1px solid ${theme.border}`,
+          padding: '0 24px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          position: 'sticky',
+          top: 0,
+          zIndex: 1000
+        }}>
+          <span style={{ fontWeight: '600', fontSize: '15px' }}>CeesarCode Interview Mode</span>
+          <button
+            onClick={() => setIsInterviewMode(false)}
+            style={{
+              backgroundColor: theme.surface,
+              color: theme.text,
+              border: `1px solid ${theme.border}`,
+              borderRadius: '8px',
+              padding: '8px 16px',
+              fontSize: '14px',
+              cursor: 'pointer'
+            }}
+          >
+            Exit Interview Mode
+          </button>
+        </header>
+        <InterviewSession isDarkMode={isDarkMode} />
+      </div>
+    )
+  }
+
   return (
     <div style={{
       minHeight: '100vh',
@@ -4686,6 +4731,21 @@ function AppContent() {
           >
             <IconPlus size={16} />
             <span>Create Problem</span>
+          </button>
+          <button
+            onClick={() => setIsInterviewMode(true)}
+            style={{
+              backgroundColor: theme.surface,
+              color: theme.text,
+              border: `1px solid ${theme.border}`,
+              borderRadius: '8px',
+              padding: '10px 20px',
+              fontSize: '14px',
+              cursor: 'pointer',
+              fontWeight: '500'
+            }}
+          >
+            Interview Mode
           </button>
           <button
             onClick={() => setShowAgent(true)}

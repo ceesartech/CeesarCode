@@ -1,0 +1,85 @@
+const BASE_URL = '/api/v1/interviews'
+
+async function request(url, options) {
+  const response = await fetch(url, options)
+  let data = null
+  try {
+    data = await response.json()
+  } catch (err) {
+    data = null
+  }
+  if (!response.ok) {
+    const message = data && data.error
+      ? data.error
+      : `Request failed with status ${response.status}`
+    throw new Error(message)
+  }
+  return data
+}
+
+function postJson(url, body) {
+  return request(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {})
+  })
+}
+
+export function fetchTracks() {
+  return request(`${BASE_URL}/tracks`, { method: 'GET' })
+}
+
+export function createInterview(track, candidateLabel) {
+  const payload = { track }
+  if (candidateLabel && candidateLabel.trim()) {
+    payload.candidateLabel = candidateLabel.trim()
+  }
+  return postJson(BASE_URL, payload)
+}
+
+export function getInterview(id) {
+  return request(`${BASE_URL}/${encodeURIComponent(id)}`, { method: 'GET' })
+}
+
+export function startRound(id, rid) {
+  return postJson(
+    `${BASE_URL}/${encodeURIComponent(id)}/rounds/${encodeURIComponent(rid)}/start`,
+    {}
+  )
+}
+
+export function saveDraft(id, rid, payload) {
+  return postJson(
+    `${BASE_URL}/${encodeURIComponent(id)}/rounds/${encodeURIComponent(rid)}/draft`,
+    payload
+  )
+}
+
+export function runRound(id, rid, payload) {
+  return postJson(
+    `${BASE_URL}/${encodeURIComponent(id)}/rounds/${encodeURIComponent(rid)}/run`,
+    payload
+  )
+}
+
+export function finishRound(id, rid, payload) {
+  return postJson(
+    `${BASE_URL}/${encodeURIComponent(id)}/rounds/${encodeURIComponent(rid)}/finish`,
+    payload
+  )
+}
+
+export function submitRating(id, payload) {
+  return postJson(
+    `${BASE_URL}/${encodeURIComponent(id)}/ratings`,
+    payload
+  )
+}
+
+export function getReport(id) {
+  return request(`${BASE_URL}/${encodeURIComponent(id)}/report`, { method: 'GET' })
+}
+
+export function publishReport(id) {
+  return postJson(`${BASE_URL}/${encodeURIComponent(id)}/publish`, {})
+}

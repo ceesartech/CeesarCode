@@ -1,0 +1,1352 @@
+import React, { useState, useEffect, useRef } from 'react'
+import {
+  fetchTracks,
+  createInterview,
+  startRound,
+  saveDraft,
+  runRound,
+  finishRound,
+  submitRating,
+  getReport,
+  publishReport
+} from '../interviewApi'
+
+function getTheme(isDarkMode) {
+  if (isDarkMode) {
+    return {
+      primary: '#3B82F6',
+      secondary: '#1F2937',
+      background: '#0F172A',
+      surface: '#1E293B',
+      surfaceHover: '#334155',
+      text: '#F8FAFC',
+      textSecondary: '#94A3B8',
+      border: '#334155',
+      success: '#34D399',
+      error: '#F87171',
+      warning: '#FBBF24',
+      codeBackground: '#0B1120'
+    }
+  }
+  return {
+    primary: '#2563EB',
+    secondary: '#F9FAFB',
+    background: '#FFFFFF',
+    surface: '#F9FAFB',
+    surfaceHover: '#F3F4F6',
+    text: '#111827',
+    textSecondary: '#6B7280',
+    border: '#E5E7EB',
+    success: '#10B981',
+    error: '#EF4444',
+    warning: '#F59E0B',
+    codeBackground: '#F3F4F6'
+  }
+}
+
+function formatSeconds(totalSeconds) {
+  const clamped = Math.max(0, Math.floor(totalSeconds || 0))
+  const hours = Math.floor(clamped / 3600)
+  const minutes = Math.floor((clamped % 3600) / 60)
+  const seconds = clamped % 60
+  const pad = (n) => (n < 10 ? `0${n}` : `${n}`)
+  if (hours > 0) {
+    return `${hours}:${pad(minutes)}:${pad(seconds)}`
+  }
+  return `${pad(minutes)}:${pad(seconds)}`
+}
+
+function defaultFileName(language) {
+  if (language === 'cpp') {
+    return 'Main.cpp'
+  }
+  return 'Main.py'
+}
+
+function buildInitialDraft(round) {
+  const draft = round && round.draft ? round.draft : {}
+  const language = draft.language || (round && round.language) || 'python'
+  const files = draft.files && typeof draft.files === 'object' ? draft.files : {}
+  const fileNames = Object.keys(files)
+  const fileName = fileNames.length > 0 ? fileNames[0] : defaultFileName(language)
+  const code = fileNames.length > 0 ? (files[fileName] || '') : ''
+  const notes = draft.notes || ''
+  return { fileName, code, notes, language }
+}
+
+function buildInitialRating(round) {
+  const rating = round && round.rating ? round.rating : null
+  const dims = rating && rating.dimensions ? rating.dimensions : {}
+  return {
+    outcome: typeof dims.outcome === 'number' ? dims.outcome : 0,
+    reasoning: typeof dims.reasoning === 'number' ? dims.reasoning : 0,
+    verification: typeof dims.verification === 'number' ? dims.verification : 0,
+    notes: rating && rating.notes ? rating.notes : ''
+  }
+}
+
+function clampScore(value) {
+  const num = parseInt(value, 10)
+  if (Number.isNaN(num)) {
+    return 0
+  }
+  if (num < 0) {
+    return 0
+  }
+  if (num > 4) {
+    return 4
+  }
+  return num
+}
+
+export default function InterviewSession({ isDarkMode }) {
+  const theme = getTheme(Boolean(isDarkMode))
+
+  const [tracks, setTracks] = useState([])
+  const [tracksLoading, setTracksLoading] = useState(true)
+  const [selectedTrackId, setSelectedTrackId] = useState('')
+  const [candidateLabel, setCandidateLabel] = useState('')
+
+  const [session, setSession] = useState(null)
+  const [selectedRoundId, setSelectedRoundId] = useState('')
+  const [remainingByRound, setRemainingByRound] = useState({})
+
+  const [draftsByRound, setDraftsByRound] = useState({})
+  const [runResultsByRound, setRunResultsByRound] = useState({})
+  const [ratingsByRound, setRatingsByRound] = useState({})
+
+  const [report, setReport] = useState(null)
+  const [showReport, setShowReport] = useState(false)
+
+  const [busyAction, setBusyAction] = useState('')
+  const [errorMessage, setErrorMessage] = useState('')
+  const [statusMessage, setStatusMessage] = useState('')
+
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const loadTrackList = async () => {
+    setTracksLoading(true)
+    setErrorMessage('')
+    try {
+      const data = await fetchTracks()
+      if (!mountedRef.current) return
+      const list = data && Array.isArray(data.tracks) ? data.tracks : []
+      setTracks(list)
+      if (list.length > 0 && !selectedTrackId) {
+        setSelectedTrackId(list[0].id)
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to load interview tracks.')
+    } finally {
+      if (mountedRef.current) {
+        setTracksLoading(false)
+      }
+    }
+  }
+
+  useEffect(() => {
+    loadTrackList()
+  }, [])
+
+  const applySession = (nextSession, resetEditors) => {
+    setSession(nextSession)
+    if (!nextSession || !Array.isArray(nextSession.rounds)) {
+      return
+    }
+    const nextRemaining = {}
+    for (let i = 0; i < nextSession.rounds.length; i++) {
+      const r = nextSession.rounds[i]
+      if (r && r.id) {
+        const sec = typeof r.remainingSeconds === 'number' ? Math.max(0, Math.floor(r.remainingSeconds)) : 0
+        nextRemaining[r.id] = sec
+      }
+    }
+    setRemainingByRound(nextRemaining)
+
+    setDraftsByRound((prev) => {
+      const next = resetEditors ? {} : { ...prev }
+      for (let i = 0; i < nextSession.rounds.length; i++) {
+        const r = nextSession.rounds[i]
+        if (r && r.id && !next[r.id]) {
+          next[r.id] = buildInitialDraft(r)
+        }
+      }
+      return next
+    })
+
+    setRatingsByRound((prev) => {
+      const next = resetEditors ? {} : { ...prev }
+      for (let i = 0; i < nextSession.rounds.length; i++) {
+        const r = nextSession.rounds[i]
+        if (r && r.id && !next[r.id]) {
+          next[r.id] = buildInitialRating(r)
+        }
+      }
+      return next
+    })
+  }
+
+  useEffect(() => {
+    if (!session || !Array.isArray(session.rounds)) {
+      return undefined
+    }
+    const hasActive = session.rounds.some((r) => r && r.status === 'active')
+    if (!hasActive) {
+      return undefined
+    }
+    const intervalId = setInterval(() => {
+      setRemainingByRound((prev) => {
+        const next = { ...prev }
+        let changed = false
+        for (let i = 0; i < session.rounds.length; i++) {
+          const r = session.rounds[i]
+          if (r && r.status === 'active') {
+            const cur = typeof next[r.id] === 'number' ? next[r.id] : 0
+            if (cur > 0) {
+              next[r.id] = cur - 1
+              changed = true
+            }
+          }
+        }
+        return changed ? next : prev
+      })
+    }, 1000)
+    return () => clearInterval(intervalId)
+  }, [session])
+
+  const handleStartSession = async () => {
+    if (!selectedTrackId || busyAction) return
+    setBusyAction('create')
+    setErrorMessage('')
+    setStatusMessage('')
+    try {
+      const data = await createInterview(selectedTrackId, candidateLabel)
+      if (!mountedRef.current) return
+      const created = data && data.session ? data.session : null
+      if (!created) {
+        throw new Error('Server did not return a session.')
+      }
+      applySession(created, true)
+      setReport(null)
+      setShowReport(false)
+      const firstRounds = Array.isArray(created.rounds) ? created.rounds : []
+      setSelectedRoundId(firstRounds.length > 0 ? firstRounds[0].id : '')
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to start session.')
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction('')
+      }
+    }
+  }
+
+  const updateDraftField = (roundId, field, value, fallbackRound) => {
+    setDraftsByRound((prev) => {
+      const current = prev[roundId] || buildInitialDraft(fallbackRound)
+      return {
+        ...prev,
+        [roundId]: {
+          ...current,
+          [field]: value
+        }
+      }
+    })
+  }
+
+  const updateRatingField = (roundId, field, value, fallbackRound) => {
+    setRatingsByRound((prev) => {
+      const current = prev[roundId] || buildInitialRating(fallbackRound)
+      return {
+        ...prev,
+        [roundId]: {
+          ...current,
+          [field]: value
+        }
+      }
+    })
+  }
+
+  const buildPayloadForRound = (round) => {
+    const draft = draftsByRound[round.id] || buildInitialDraft(round)
+    const isCodeRound = round.primitive === 'code' || round.primitive === 'modeling'
+    const files = isCodeRound ? { [draft.fileName]: draft.code } : {}
+    return {
+      files,
+      notes: draft.notes,
+      language: draft.language
+    }
+  }
+
+  const handleStartRound = async (round) => {
+    if (!session || !round || busyAction) return
+    setBusyAction(`start-${round.id}`)
+    setErrorMessage('')
+    setStatusMessage('')
+    try {
+      const data = await startRound(session.id, round.id)
+      if (!mountedRef.current) return
+      if (data && data.session) {
+        applySession(data.session, false)
+        setStatusMessage(`Started round: ${round.title}`)
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to start round.')
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction('')
+      }
+    }
+  }
+
+  const handleSaveDraft = async (round) => {
+    if (!session || !round || busyAction) return
+    setBusyAction(`draft-${round.id}`)
+    setErrorMessage('')
+    setStatusMessage('')
+    try {
+      const payload = buildPayloadForRound(round)
+      const data = await saveDraft(session.id, round.id, payload)
+      if (!mountedRef.current) return
+      if (data && data.session) {
+        applySession(data.session, false)
+        setStatusMessage('Draft saved.')
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to save draft.')
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction('')
+      }
+    }
+  }
+
+  const handleRunRound = async (round) => {
+    if (!session || !round || busyAction) return
+    setBusyAction(`run-${round.id}`)
+    setErrorMessage('')
+    setStatusMessage('')
+    try {
+      const payload = buildPayloadForRound(round)
+      const data = await runRound(session.id, round.id, payload)
+      if (!mountedRef.current) return
+      const result = data && data.result ? data.result : null
+      setRunResultsByRound((prev) => ({
+        ...prev,
+        [round.id]: result
+      }))
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to run code.')
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction('')
+      }
+    }
+  }
+
+  const handleFinishRound = async (round) => {
+    if (!session || !round || busyAction) return
+    setBusyAction(`finish-${round.id}`)
+    setErrorMessage('')
+    setStatusMessage('')
+    try {
+      const payload = buildPayloadForRound(round)
+      const data = await finishRound(session.id, round.id, payload)
+      if (!mountedRef.current) return
+      if (data && data.session) {
+        applySession(data.session, false)
+        setStatusMessage(`Finished round: ${round.title}`)
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to finish round.')
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction('')
+      }
+    }
+  }
+
+  const handleSubmitRating = async (round) => {
+    if (!session || !round || busyAction) return
+    setBusyAction(`rating-${round.id}`)
+    setErrorMessage('')
+    setStatusMessage('')
+    try {
+      const form = ratingsByRound[round.id] || buildInitialRating(round)
+      const payload = {
+        roundId: round.id,
+        dimensions: {
+          outcome: clampScore(form.outcome),
+          reasoning: clampScore(form.reasoning),
+          verification: clampScore(form.verification)
+        },
+        notes: form.notes || ''
+      }
+      const data = await submitRating(session.id, payload)
+      if (!mountedRef.current) return
+      if (data && data.session) {
+        applySession(data.session, false)
+        setStatusMessage(`Saved rating for ${round.title}.`)
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to save rating.')
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction('')
+      }
+    }
+  }
+
+  const handleLoadReport = async () => {
+    if (!session || busyAction) return
+    setBusyAction('report')
+    setErrorMessage('')
+    setStatusMessage('')
+    try {
+      const data = await getReport(session.id)
+      if (!mountedRef.current) return
+      if (data && data.report) {
+        setReport(data.report)
+        setShowReport(true)
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to load report.')
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction('')
+      }
+    }
+  }
+
+  const handlePublishReport = async () => {
+    if (!session || busyAction) return
+    setBusyAction('publish')
+    setErrorMessage('')
+    setStatusMessage('')
+    try {
+      const data = await publishReport(session.id)
+      if (!mountedRef.current) return
+      if (data && data.report) {
+        setReport(data.report)
+        setShowReport(true)
+        setStatusMessage('Report published.')
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to publish report.')
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction('')
+      }
+    }
+  }
+
+  const badgeStyle = (status) => {
+    let bg = isDarkMode ? '#334155' : '#E5E7EB'
+    let color = theme.textSecondary
+    if (status === 'active') {
+      bg = isDarkMode ? 'rgba(59, 130, 246, 0.25)' : '#DBEAFE'
+      color = theme.primary
+    } else if (status === 'frozen') {
+      bg = isDarkMode ? 'rgba(16, 185, 129, 0.2)' : '#D1FAE5'
+      color = theme.success
+    }
+    return {
+      display: 'inline-block',
+      padding: '2px 8px',
+      borderRadius: '9999px',
+      fontSize: '11px',
+      fontWeight: '600',
+      textTransform: 'uppercase',
+      backgroundColor: bg,
+      color
+    }
+  }
+
+  const buttonStyle = (variant, disabled) => {
+    const isPrimary = variant === 'primary'
+    const isDanger = variant === 'danger'
+    let backgroundColor = isDarkMode ? '#334155' : '#E5E7EB'
+    let color = theme.text
+    if (isPrimary) {
+      backgroundColor = theme.primary
+      color = '#FFFFFF'
+    } else if (isDanger) {
+      backgroundColor = theme.error
+      color = '#FFFFFF'
+    }
+    if (disabled) {
+      backgroundColor = isDarkMode ? '#1E293B' : '#D1D5DB'
+      color = theme.textSecondary
+    }
+    return {
+      padding: '8px 14px',
+      borderRadius: '6px',
+      border: 'none',
+      backgroundColor,
+      color,
+      fontSize: '13px',
+      fontWeight: '600',
+      cursor: disabled ? 'not-allowed' : 'pointer'
+    }
+  }
+
+  const inputStyle = {
+    width: '100%',
+    boxSizing: 'border-box',
+    padding: '8px 10px',
+    borderRadius: '6px',
+    border: `1px solid ${theme.border}`,
+    backgroundColor: theme.background,
+    color: theme.text,
+    fontSize: '13px',
+    fontFamily: 'inherit'
+  }
+
+  // View 1: Track Picker (no active session)
+  if (!session) {
+    const trackList = Array.isArray(tracks) ? tracks : []
+    return (
+      <div style={{
+        padding: '24px',
+        backgroundColor: theme.background,
+        color: theme.text,
+        minHeight: '100%',
+        fontFamily: 'system-ui, -apple-system, sans-serif'
+      }}>
+        <div style={{ maxWidth: '860px', margin: '0 auto' }}>
+          <h2 style={{ margin: '0 0 6px 0', fontSize: '20px', fontWeight: '700' }}>
+            Interview Session
+          </h2>
+          <p style={{ margin: '0 0 20px 0', fontSize: '13px', color: theme.textSecondary }}>
+            Select a track to begin a timed, auditable interview session.
+          </p>
+
+          {errorMessage && (
+            <div style={{
+              padding: '10px 14px',
+              marginBottom: '16px',
+              borderRadius: '6px',
+              border: `1px solid ${theme.error}`,
+              backgroundColor: isDarkMode ? 'rgba(248, 113, 113, 0.12)' : '#FEF2F2',
+              color: theme.error,
+              fontSize: '13px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '12px'
+            }}>
+              <span>{errorMessage}</span>
+              <button
+                type="button"
+                onClick={loadTrackList}
+                style={buttonStyle('secondary', false)}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {tracksLoading ? (
+            <div style={{ padding: '24px', color: theme.textSecondary, fontSize: '14px' }}>
+              Loading interview tracks...
+            </div>
+          ) : trackList.length === 0 ? (
+            <div style={{
+              padding: '24px',
+              border: `1px solid ${theme.border}`,
+              borderRadius: '8px',
+              backgroundColor: theme.surface,
+              color: theme.textSecondary,
+              fontSize: '14px'
+            }}>
+              No interview tracks available.
+            </div>
+          ) : (
+            <div>
+              <div style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))',
+                gap: '12px',
+                marginBottom: '18px'
+              }}>
+                {trackList.map((track) => {
+                  const isSelected = track.id === selectedTrackId
+                  const roundCount = Array.isArray(track.rounds) ? track.rounds.length : 0
+                  return (
+                    <div
+                      key={track.id}
+                      onClick={() => setSelectedTrackId(track.id)}
+                      style={{
+                        padding: '16px',
+                        borderRadius: '8px',
+                        border: `2px solid ${isSelected ? theme.primary : theme.border}`,
+                        backgroundColor: isSelected ? (isDarkMode ? 'rgba(59, 130, 246, 0.1)' : '#EFF6FF') : theme.surface,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      <div style={{ fontWeight: '700', fontSize: '15px', marginBottom: '6px' }}>
+                        {track.title}
+                      </div>
+                      <div style={{ fontSize: '13px', color: theme.textSecondary, marginBottom: '12px', lineHeight: '1.4' }}>
+                        {track.description || 'No description provided.'}
+                      </div>
+                      <div style={{ display: 'flex', gap: '12px', fontSize: '12px', color: theme.textSecondary }}>
+                        <span>{track.totalMinutes || 0} min total</span>
+                        <span>{roundCount} {roundCount === 1 ? 'round' : 'rounds'}</span>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+
+              <div style={{
+                padding: '16px',
+                borderRadius: '8px',
+                border: `1px solid ${theme.border}`,
+                backgroundColor: theme.surface,
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'flex-end',
+                gap: '12px'
+              }}>
+                <div style={{ flex: '1 1 240px' }}>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '6px', color: theme.textSecondary }}>
+                    Candidate Label (optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={candidateLabel}
+                    onChange={(e) => setCandidateLabel(e.target.value)}
+                    placeholder="e.g. Candidate A"
+                    style={inputStyle}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={handleStartSession}
+                  disabled={!selectedTrackId || busyAction === 'create'}
+                  style={buttonStyle('primary', !selectedTrackId || busyAction === 'create')}
+                >
+                  {busyAction === 'create' ? 'Starting...' : 'Start Session'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  // View 2: Active Session
+  const rounds = Array.isArray(session.rounds) ? session.rounds : []
+  const selectedRound = rounds.find((r) => r && r.id === selectedRoundId) || (rounds.length > 0 ? rounds[0] : null)
+  const allFrozen = rounds.length > 0 && rounds.every((r) => r && r.status === 'frozen')
+
+  const renderRoundWorkspace = (round) => {
+    if (!round) {
+      return (
+        <div style={{ padding: '24px', color: theme.textSecondary, fontSize: '14px' }}>
+          No rounds found in this session.
+        </div>
+      )
+    }
+
+    const draft = draftsByRound[round.id] || buildInitialDraft(round)
+    const runResult = runResultsByRound[round.id] || null
+    const ratingForm = ratingsByRound[round.id] || buildInitialRating(round)
+    const isCodeOrModeling = round.primitive === 'code' || round.primitive === 'modeling'
+    const isDesign = round.primitive === 'design'
+    const rubricItems = Array.isArray(round.rubric) ? round.rubric : []
+    const remSeconds = typeof remainingByRound[round.id] === 'number'
+      ? remainingByRound[round.id]
+      : Math.max(0, Math.floor(round.remainingSeconds || 0))
+    const isTimeUp = round.status === 'active' && remSeconds === 0
+    const isBusy = Boolean(busyAction)
+
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+        {/* Round Header */}
+        <div style={{
+          padding: '16px',
+          borderRadius: '8px',
+          border: `1px solid ${theme.border}`,
+          backgroundColor: theme.surface
+        }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <h3 style={{ margin: 0, fontSize: '17px', fontWeight: '700' }}>{round.title}</h3>
+              <span style={badgeStyle(round.status)}>{round.status}</span>
+            </div>
+            {round.status === 'active' && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <span style={{
+                  fontFamily: 'monospace',
+                  fontSize: '15px',
+                  fontWeight: '700',
+                  color: isTimeUp ? theme.error : theme.primary
+                }}>
+                  {isTimeUp ? 'Time is up' : formatSeconds(remSeconds)}
+                </span>
+                {isTimeUp && (
+                  <button
+                    type="button"
+                    onClick={() => handleFinishRound(round)}
+                    disabled={isBusy}
+                    style={buttonStyle('danger', isBusy)}
+                  >
+                    {busyAction === `finish-${round.id}` ? 'Finishing...' : 'Finish'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '12px', color: theme.textSecondary, marginBottom: '12px' }}>
+            <span>Primitive: {round.primitive}</span>
+            <span>Duration: {round.durationMinutes || 0} min</span>
+            <span>Weight: {round.weight || 0}</span>
+            {round.aiPolicy && <span>AI Policy: {round.aiPolicy}</span>}
+          </div>
+
+          {round.statement && (
+            <div style={{
+              padding: '12px',
+              borderRadius: '6px',
+              backgroundColor: theme.background,
+              border: `1px solid ${theme.border}`,
+              fontSize: '13px',
+              lineHeight: '1.5',
+              whiteSpace: 'pre-wrap'
+            }}>
+              {round.statement}
+            </div>
+          )}
+
+          {rubricItems.length > 0 && (
+            <div style={{ marginTop: '12px' }}>
+              <div style={{ fontSize: '12px', fontWeight: '600', color: theme.textSecondary, marginBottom: '4px' }}>
+                Rubric
+              </div>
+              <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '12px', color: theme.textSecondary }}>
+                {rubricItems.map((item, idx) => (
+                  <li key={`${round.id}-rubric-${idx}`}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+
+        {/* Pending State */}
+        {round.status === 'pending' && (
+          <div style={{
+            padding: '20px',
+            borderRadius: '8px',
+            border: `1px solid ${theme.border}`,
+            backgroundColor: theme.surface,
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '12px'
+          }}>
+            <span style={{ fontSize: '13px', color: theme.textSecondary }}>
+              This round has not started yet. Starting it will begin the server-owned timer.
+            </span>
+            <button
+              type="button"
+              onClick={() => handleStartRound(round)}
+              disabled={isBusy}
+              style={buttonStyle('primary', isBusy)}
+            >
+              {busyAction === `start-${round.id}` ? 'Starting...' : 'Start Round'}
+            </button>
+          </div>
+        )}
+
+        {/* Active State */}
+        {round.status === 'active' && (
+          <div style={{
+            padding: '16px',
+            borderRadius: '8px',
+            border: `1px solid ${theme.border}`,
+            backgroundColor: theme.surface,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '14px'
+          }}>
+            {isDesign && (
+              <div style={{
+                padding: '10px 12px',
+                borderRadius: '6px',
+                border: `1px solid ${theme.warning}`,
+                backgroundColor: isDarkMode ? 'rgba(251, 191, 36, 0.1)' : '#FFFBEB',
+                color: theme.warning,
+                fontSize: '12px'
+              }}>
+                Note: The diagram canvas is out of scope for this round type in v1. Use the notes area below for your design.
+              </div>
+            )}
+
+            {isCodeOrModeling && (
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', fontSize: '12px', color: theme.textSecondary }}>
+                  <span>Language: <strong style={{ color: theme.text }}>{draft.language}</strong></span>
+                  <span>File: <strong style={{ color: theme.text }}>{draft.fileName}</strong></span>
+                </div>
+                <textarea
+                  value={draft.code}
+                  onChange={(e) => updateDraftField(round.id, 'code', e.target.value, round)}
+                  rows={14}
+                  placeholder={`Write your ${draft.language} solution in ${draft.fileName}...`}
+                  style={{
+                    ...inputStyle,
+                    fontFamily: '"SF Mono", Monaco, Consolas, monospace',
+                    backgroundColor: theme.codeBackground,
+                    lineHeight: '1.5',
+                    resize: 'vertical'
+                  }}
+                />
+              </div>
+            )}
+
+            <div>
+              <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '6px', color: theme.textSecondary }}>
+                Notes
+              </label>
+              <textarea
+                value={draft.notes}
+                onChange={(e) => updateDraftField(round.id, 'notes', e.target.value, round)}
+                rows={isCodeOrModeling ? 5 : 12}
+                placeholder="Write your reasoning, trade-offs, verification steps, or response here..."
+                style={{
+                  ...inputStyle,
+                  lineHeight: '1.5',
+                  resize: 'vertical'
+                }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+              <div style={{ fontSize: '12px', color: theme.textSecondary }}>
+                {round.draft && round.draft.savedAt ? `Last saved: ${round.draft.savedAt}` : 'Not saved yet'}
+              </div>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={() => handleSaveDraft(round)}
+                  disabled={isBusy}
+                  style={buttonStyle('secondary', isBusy)}
+                >
+                  {busyAction === `draft-${round.id}` ? 'Saving...' : 'Save draft'}
+                </button>
+                {isCodeOrModeling && (
+                  <button
+                    type="button"
+                    onClick={() => handleRunRound(round)}
+                    disabled={isBusy}
+                    style={buttonStyle('primary', isBusy)}
+                  >
+                    {busyAction === `run-${round.id}` ? 'Running...' : 'Run'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleFinishRound(round)}
+                  disabled={isBusy}
+                  style={buttonStyle('danger', isBusy)}
+                >
+                  {busyAction === `finish-${round.id}` ? 'Finishing...' : 'Finish'}
+                </button>
+              </div>
+            </div>
+
+            {isCodeOrModeling && runResult && (
+              <div style={{
+                padding: '12px',
+                borderRadius: '6px',
+                border: `1px solid ${theme.border}`,
+                backgroundColor: theme.codeBackground,
+                fontFamily: '"SF Mono", Monaco, Consolas, monospace',
+                fontSize: '12px'
+              }}>
+                <div style={{ fontWeight: '700', marginBottom: '8px', color: theme.text }}>
+                  Run Verdict: {runResult.verdict || 'unknown'}
+                </div>
+                <div style={{ marginBottom: '8px' }}>
+                  <div style={{ color: theme.textSecondary, marginBottom: '2px' }}>stdout:</div>
+                  <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: theme.text }}>
+                    {runResult.stdout || '(empty)'}
+                  </pre>
+                </div>
+                <div>
+                  <div style={{ color: theme.textSecondary, marginBottom: '2px' }}>stderr:</div>
+                  <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: theme.error }}>
+                    {runResult.stderr || '(empty)'}
+                  </pre>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Frozen State */}
+        {round.status === 'frozen' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <div style={{
+              padding: '16px',
+              borderRadius: '8px',
+              border: `1px solid ${theme.border}`,
+              backgroundColor: theme.surface,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px'
+            }}>
+              <div style={{ fontSize: '13px', fontWeight: '600' }}>
+                Frozen Artifact
+              </div>
+              <div style={{ fontSize: '12px', color: theme.textSecondary }}>
+                {round.frozenAt ? `Frozen at: ${round.frozenAt}` : 'Frozen'}
+                {round.artifactHash ? ` | Hash: ${round.artifactHash.slice(0, 12)}` : ''}
+              </div>
+
+              {isCodeOrModeling && (
+                <div>
+                  <div style={{ fontSize: '12px', color: theme.textSecondary, marginBottom: '4px' }}>
+                    Submitted File ({draft.fileName})
+                  </div>
+                  <pre style={{
+                    margin: 0,
+                    padding: '10px',
+                    borderRadius: '6px',
+                    border: `1px solid ${theme.border}`,
+                    backgroundColor: theme.codeBackground,
+                    fontFamily: '"SF Mono", Monaco, Consolas, monospace',
+                    fontSize: '12px',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                    maxHeight: '240px',
+                    overflowY: 'auto'
+                  }}>
+                    {draft.code || '(empty)'}
+                  </pre>
+                </div>
+              )}
+
+              <div>
+                <div style={{ fontSize: '12px', color: theme.textSecondary, marginBottom: '4px' }}>
+                  Submitted Notes
+                </div>
+                <div style={{
+                  padding: '10px',
+                  borderRadius: '6px',
+                  border: `1px solid ${theme.border}`,
+                  backgroundColor: theme.background,
+                  fontSize: '13px',
+                  whiteSpace: 'pre-wrap'
+                }}>
+                  {draft.notes || '(none)'}
+                </div>
+              </div>
+
+              {round.verdict && (
+                <div style={{
+                  padding: '10px',
+                  borderRadius: '6px',
+                  border: `1px solid ${theme.border}`,
+                  backgroundColor: theme.background,
+                  fontSize: '12px'
+                }}>
+                  <div style={{ fontWeight: '700', marginBottom: '6px' }}>
+                    Judge Verdict: {round.verdict.verdict} ({round.verdict.passed || 0}/{round.verdict.total || 0} tests passed)
+                  </div>
+                  {Array.isArray(round.verdict.tests) && round.verdict.tests.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                      {round.verdict.tests.map((t, idx) => (
+                        <div key={`${round.id}-test-${t.name || idx}`} style={{ display: 'flex', justifyContent: 'space-between', color: theme.textSecondary }}>
+                          <span>{t.name || `Test ${idx + 1}`}</span>
+                          <span>{t.status} ({t.timeMs || 0} ms)</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Interviewer Rating Form */}
+            <div style={{
+              padding: '16px',
+              borderRadius: '8px',
+              border: `1px solid ${theme.border}`,
+              backgroundColor: theme.surface,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '12px'
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontSize: '14px', fontWeight: '700' }}>Interviewer Rating (0-4)</span>
+                {round.rating && round.rating.ratedAt && (
+                  <span style={{ fontSize: '11px', color: theme.success }}>
+                    Rated at {round.rating.ratedAt}
+                  </span>
+                )}
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '4px', color: theme.textSecondary }}>
+                    Outcome (0-4)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={4}
+                    step={1}
+                    value={ratingForm.outcome}
+                    onChange={(e) => updateRatingField(round.id, 'outcome', e.target.value, round)}
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '4px', color: theme.textSecondary }}>
+                    Reasoning (0-4)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={4}
+                    step={1}
+                    value={ratingForm.reasoning}
+                    onChange={(e) => updateRatingField(round.id, 'reasoning', e.target.value, round)}
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '4px', color: theme.textSecondary }}>
+                    Verification (0-4)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={4}
+                    step={1}
+                    value={ratingForm.verification}
+                    onChange={(e) => updateRatingField(round.id, 'verification', e.target.value, round)}
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '4px', color: theme.textSecondary }}>
+                  Interviewer Notes
+                </label>
+                <textarea
+                  value={ratingForm.notes}
+                  onChange={(e) => updateRatingField(round.id, 'notes', e.target.value, round)}
+                  rows={3}
+                  placeholder="Evidence and observations..."
+                  style={{ ...inputStyle, resize: 'vertical' }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  onClick={() => handleSubmitRating(round)}
+                  disabled={isBusy}
+                  style={buttonStyle('primary', isBusy)}
+                >
+                  {busyAction === `rating-${round.id}` ? 'Saving Rating...' : 'Save Rating'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const renderReportView = () => {
+    if (!report) {
+      return (
+        <div style={{ padding: '24px', color: theme.textSecondary, fontSize: '14px' }}>
+          No report loaded yet.
+        </div>
+      )
+    }
+    const reportRounds = Array.isArray(report.rounds) ? report.rounds : []
+    const pendingList = Array.isArray(report.pending) ? report.pending : []
+    const priorities = report.candidateView && Array.isArray(report.candidateView.priorities)
+      ? report.candidateView.priorities
+      : []
+
+    return (
+      <div style={{
+        padding: '20px',
+        borderRadius: '8px',
+        border: `1px solid ${theme.border}`,
+        backgroundColor: theme.surface,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '16px'
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+          <div>
+            <h3 style={{ margin: '0 0 4px 0', fontSize: '18px', fontWeight: '700' }}>
+              Interview Report: {report.trackTitle || report.track}
+            </h3>
+            <div style={{ fontSize: '13px', color: theme.textSecondary }}>
+              Total Score: <strong style={{ color: theme.text }}>{typeof report.total === 'number' ? report.total.toFixed(2) : '0.00'}</strong>
+              {' | '}
+              Status: {report.published ? 'Published' : 'Draft'}
+              {' | '}
+              {report.complete ? 'Complete' : 'Incomplete'}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: '8px' }}>
+            <button
+              type="button"
+              onClick={handleLoadReport}
+              disabled={Boolean(busyAction)}
+              style={buttonStyle('secondary', Boolean(busyAction))}
+            >
+              Refresh Report
+            </button>
+            <button
+              type="button"
+              onClick={handlePublishReport}
+              disabled={Boolean(busyAction) || Boolean(report.published)}
+              style={buttonStyle('primary', Boolean(busyAction) || Boolean(report.published))}
+            >
+              {report.published ? 'Published' : (busyAction === 'publish' ? 'Publishing...' : 'Publish')}
+            </button>
+          </div>
+        </div>
+
+        {pendingList.length > 0 && (
+          <div style={{
+            padding: '12px',
+            borderRadius: '6px',
+            border: `1px solid ${theme.warning}`,
+            backgroundColor: isDarkMode ? 'rgba(251, 191, 36, 0.1)' : '#FFFBEB',
+            fontSize: '13px'
+          }}>
+            <div style={{ fontWeight: '600', color: theme.warning, marginBottom: '6px' }}>
+              Pending Rounds
+            </div>
+            <ul style={{ margin: 0, paddingLeft: '18px', color: theme.text }}>
+              {pendingList.map((title, idx) => (
+                <li key={`pending-${idx}`}>{title}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        <div style={{ overflowX: 'auto' }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+            <thead>
+              <tr style={{ borderBottom: `1px solid ${theme.border}`, textAlign: 'left', color: theme.textSecondary }}>
+                <th style={{ padding: '8px' }}>Round</th>
+                <th style={{ padding: '8px' }}>Weight</th>
+                <th style={{ padding: '8px' }}>Outcome</th>
+                <th style={{ padding: '8px' }}>Reasoning</th>
+                <th style={{ padding: '8px' }}>Verification</th>
+                <th style={{ padding: '8px' }}>Round Score</th>
+                <th style={{ padding: '8px' }}>State</th>
+              </tr>
+            </thead>
+            <tbody>
+              {reportRounds.map((r, idx) => (
+                <tr key={r.id || `report-round-${idx}`} style={{ borderBottom: `1px solid ${theme.border}` }}>
+                  <td style={{ padding: '8px', fontWeight: '600' }}>{r.title}</td>
+                  <td style={{ padding: '8px' }}>{r.weight}</td>
+                  <td style={{ padding: '8px' }}>{typeof r.outcome === 'number' ? r.outcome.toFixed(2) : '0.00'}</td>
+                  <td style={{ padding: '8px' }}>{typeof r.reasoning === 'number' ? r.reasoning.toFixed(2) : '0.00'}</td>
+                  <td style={{ padding: '8px' }}>{typeof r.verification === 'number' ? r.verification.toFixed(2) : '0.00'}</td>
+                  <td style={{ padding: '8px', fontWeight: '600' }}>{typeof r.roundScore === 'number' ? r.roundScore.toFixed(2) : '0.00'}</td>
+                  <td style={{ padding: '8px' }}>{r.complete ? 'Complete' : 'Pending'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        {priorities.length > 0 && (
+          <div style={{
+            padding: '12px',
+            borderRadius: '6px',
+            border: `1px solid ${theme.border}`,
+            backgroundColor: theme.background
+          }}>
+            <div style={{ fontSize: '13px', fontWeight: '700', marginBottom: '6px' }}>
+              Candidate Priorities
+            </div>
+            <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '13px', color: theme.textSecondary }}>
+              {priorities.map((p, idx) => (
+                <li key={`priority-${idx}`}>{p}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  return (
+    <div style={{
+      padding: '16px 20px',
+      backgroundColor: theme.background,
+      color: theme.text,
+      minHeight: '100%',
+      fontFamily: 'system-ui, -apple-system, sans-serif'
+    }}>
+      {/* Session Header */}
+      <div style={{
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        gap: '12px',
+        paddingBottom: '12px',
+        marginBottom: '16px',
+        borderBottom: `1px solid ${theme.border}`
+      }}>
+        <div>
+          <div style={{ fontSize: '17px', fontWeight: '700' }}>
+            {session.trackTitle || session.track}
+            {session.candidateLabel ? ` (${session.candidateLabel})` : ''}
+          </div>
+          <div style={{ fontSize: '12px', color: theme.textSecondary }}>
+            Session ID: {session.id} | Status: {session.status}
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          {showReport ? (
+            <button
+              type="button"
+              onClick={() => setShowReport(false)}
+              style={buttonStyle('secondary', false)}
+            >
+              Back to Rounds
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleLoadReport}
+              disabled={Boolean(busyAction)}
+              style={buttonStyle(allFrozen ? 'primary' : 'secondary', Boolean(busyAction))}
+            >
+              {busyAction === 'report' ? 'Loading Report...' : 'Load Report'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Inline Error / Status */}
+      {errorMessage && (
+        <div style={{
+          padding: '10px 14px',
+          marginBottom: '14px',
+          borderRadius: '6px',
+          border: `1px solid ${theme.error}`,
+          backgroundColor: isDarkMode ? 'rgba(248, 113, 113, 0.12)' : '#FEF2F2',
+          color: theme.error,
+          fontSize: '13px'
+        }}>
+          {errorMessage}
+        </div>
+      )}
+
+      {statusMessage && (
+        <div style={{
+          padding: '10px 14px',
+          marginBottom: '14px',
+          borderRadius: '6px',
+          border: `1px solid ${theme.success}`,
+          backgroundColor: isDarkMode ? 'rgba(52, 211, 153, 0.12)' : '#ECFDF5',
+          color: theme.success,
+          fontSize: '13px'
+        }}>
+          {statusMessage}
+        </div>
+      )}
+
+      {/* Main Content: Report or Two-Column Layout */}
+      {showReport ? (
+        renderReportView()
+      ) : (
+        <div style={{
+          display: 'grid',
+          gridTemplateColumns: '280px 1fr',
+          gap: '16px',
+          alignItems: 'start'
+        }}>
+          {/* Left Column: Round List */}
+          <div style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '8px'
+          }}>
+            {rounds.map((r) => {
+              const isSelected = selectedRound && r.id === selectedRound.id
+              const rem = typeof remainingByRound[r.id] === 'number'
+                ? remainingByRound[r.id]
+                : Math.max(0, Math.floor(r.remainingSeconds || 0))
+              const timeUp = r.status === 'active' && rem === 0
+              return (
+                <div
+                  key={r.id}
+                  onClick={() => setSelectedRoundId(r.id)}
+                  style={{
+                    padding: '12px',
+                    borderRadius: '8px',
+                    border: `2px solid ${isSelected ? theme.primary : theme.border}`,
+                    backgroundColor: isSelected ? (isDarkMode ? 'rgba(59, 130, 246, 0.1)' : '#EFF6FF') : theme.surface,
+                    cursor: 'pointer'
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
+                    <span style={{ fontWeight: '600', fontSize: '14px' }}>{r.title}</span>
+                    <span style={badgeStyle(r.status)}>{r.status}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', color: theme.textSecondary }}>
+                    <span>Weight: {r.weight || 0}</span>
+                    {r.status === 'active' && (
+                      <span style={{
+                        fontFamily: 'monospace',
+                        fontWeight: '700',
+                        color: timeUp ? theme.error : theme.primary
+                      }}>
+                        {timeUp ? 'Time is up' : formatSeconds(rem)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+
+          {/* Right Column: Active Round Workspace */}
+          <div>
+            {renderRoundWorkspace(selectedRound)}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

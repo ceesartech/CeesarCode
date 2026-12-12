@@ -182,6 +182,9 @@ type ExecJob struct {
 	Stdin          string `json:"stdin,omitempty"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	MemoryMB       int    `json:"memory_mb"`
+	CPUs           int    `json:"cpus,omitempty"`
+	PidsLimit      int    `json:"pids_limit,omitempty"`
+	Image          string `json:"image,omitempty"`
 }
 
 // safeJoin joins base with untrusted segments and refuses any result that escapes base.
@@ -320,6 +323,11 @@ func main() {
 	// New v1 API endpoints for pair programming and system design agents
 	mux.HandleFunc("/api/v1/agent/pair-programming", handlePairProgramming)
 	mux.HandleFunc("/api/v1/agent/system-design", handleSystemDesign)
+
+	// Interview mode: timed, server-owned sessions over the same sandbox.
+	mux.HandleFunc("/api/v1/interviews/tracks", handleInterviewTracks)
+	mux.HandleFunc("/api/v1/interviews", handleInterviewsRoot)
+	mux.HandleFunc("/api/v1/interviews/", handleInterviewRoutes)
 
 	mux.Handle("/", http.FileServer(http.Dir(distDir)))
 

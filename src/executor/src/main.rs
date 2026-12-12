@@ -50,6 +50,16 @@ struct Job {
     timeout_seconds: u64,
     #[serde(default)]
     memory_mb: u64,
+    /// CPU limit for the sandbox.
+    #[serde(default)]
+    cpus: u32,
+    /// Process limit for the sandbox.
+    #[serde(default)]
+    pids_limit: u32,
+    /// Optional sandbox image override. The caller allowlists it; the executor never
+    /// derives an image from submission content.
+    #[serde(default)]
+    image: String,
 }
 
 fn default_mode() -> String {
@@ -184,22 +194,66 @@ fn validate_under_runtime(path: &str, runtime_dir: &str) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Everything one `docker run` needs, resolved once per job so the argv builder stays pure.
+struct SandboxSpec {
+    docker: String,
+    image: String,
+    volume: String,
+    /// "job" mounts only this submission's directory; "volume" mounts the whole volume.
+    scope: String,
+    /// Directory under the volume to expose when scope is "job".
+    subpath: String,
+    /// Working directory inside the container.
+    workdir: String,
+    memory_mb: u64,
+    cpus: u32,
+    pids: u32,
+}
+
+impl SandboxSpec {
+    fn from_job(job: &Job, submission_dir: &Path, memory_mb: u64) -> SandboxSpec {
+        let scope = env_or("CQ_SANDBOX_SCOPE", "job");
+        let image = if job.image.is_empty() {
+            env_or("CQ_SANDBOX_IMAGE", "ceesarcode/sandbox:latest")
+        } else {
+            job.image.clone()
+        };
+        // Submissions are direct children of the runtime dir, so the volume subpath is
+        // just the directory name.
+        let subpath = submission_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let workdir = if scope == "job" && !subpath.is_empty() {
+            "/runtime".to_string()
+        } else {
+            submission_dir.to_string_lossy().to_string()
+        };
+        SandboxSpec {
+            docker: env_or("CQ_DOCKER", "docker"),
+            image,
+            volume: env_or("CQ_SANDBOX_VOLUME", "ceesarcode-runtime"),
+            scope,
+            subpath,
+            workdir,
+            memory_mb,
+            cpus: if job.cpus == 0 { 1 } else { job.cpus },
+            pids: if job.pids_limit == 0 {
+                128
+            } else {
+                job.pids_limit
+            },
+        }
+    }
+}
+
 /// Build the `docker run` argv for one execution. Kept pure so it can be unit tested
 /// without a Docker daemon.
-fn docker_argv(
-    docker: &str,
-    image: &str,
-    volume: &str,
-    workdir_in_container: &str,
-    memory_mb: u64,
-    container_name: &str,
-    cmd: &str,
-) -> Vec<String> {
-    let mem = format!("{memory_mb}m");
-    let cpus = "1";
-    let pids = "128";
-    vec![
-        docker.to_string(),
+fn docker_argv(sandbox: &SandboxSpec, container_name: &str, cmd: &str) -> Vec<String> {
+    let mem = format!("{}m", sandbox.memory_mb);
+    let mut argv: Vec<String> = vec![
+        sandbox.docker.clone(),
         "run".into(),
         "--rm".into(),
         "-i".into(),
@@ -208,31 +262,51 @@ fn docker_argv(
         "--network=none".into(),
         format!("--memory={mem}"),
         format!("--memory-swap={mem}"),
-        format!("--cpus={cpus}"),
-        format!("--pids-limit={pids}"),
+        format!("--cpus={}", sandbox.cpus),
+        format!("--pids-limit={}", sandbox.pids),
         "--read-only".into(),
         "--tmpfs=/tmp:rw,size=64m,exec".into(),
         "--cap-drop=ALL".into(),
         "--security-opt=no-new-privileges".into(),
-        "-e".into(),
-        "HOME=/tmp".into(),
-        "-e".into(),
-        "TMPDIR=/tmp".into(),
-        "-e".into(),
-        "GOCACHE=/tmp/go-cache".into(),
-        "-e".into(),
-        "GOPATH=/tmp/go".into(),
-        "-e".into(),
-        "GOFLAGS=-mod=mod".into(),
-        "-v".into(),
-        format!("{volume}:/runtime"),
-        "-w".into(),
-        workdir_in_container.into(),
-        image.into(),
-        "sh".into(),
-        "-c".into(),
-        cmd.into(),
-    ]
+    ];
+
+    // Numerics must be deterministic and must not trip --pids-limit. An unpinned BLAS
+    // spawns one thread per host core, which both varies results and blows the cap.
+    for (key, value) in [
+        ("HOME", "/tmp"),
+        ("TMPDIR", "/tmp"),
+        ("GOCACHE", "/tmp/go-cache"),
+        ("GOPATH", "/tmp/go"),
+        ("GOFLAGS", "-mod=mod"),
+        ("OMP_NUM_THREADS", "1"),
+        ("OPENBLAS_NUM_THREADS", "1"),
+        ("MKL_NUM_THREADS", "1"),
+        ("NUMEXPR_NUM_THREADS", "1"),
+        ("PYTHONHASHSEED", "0"),
+    ] {
+        argv.push("-e".into());
+        argv.push(format!("{key}={value}"));
+    }
+
+    // Scope the mount to this job so one submission cannot read another's files.
+    if sandbox.scope == "job" && !sandbox.subpath.is_empty() {
+        argv.push("--mount".into());
+        argv.push(format!(
+            "type=volume,source={},target=/runtime,volume-subpath={}",
+            sandbox.volume, sandbox.subpath
+        ));
+    } else {
+        argv.push("-v".into());
+        argv.push(format!("{}:/runtime", sandbox.volume));
+    }
+
+    argv.push("-w".into());
+    argv.push(sandbox.workdir.clone());
+    argv.push(sandbox.image.clone());
+    argv.push("sh".into());
+    argv.push("-c".into());
+    argv.push(cmd.into());
+    argv
 }
 
 /// Read a stream, keeping at most `MAX_OUTPUT_BYTES` but draining the rest so the
@@ -401,9 +475,6 @@ fn execute(job: &Job) -> Result<ExecutionResult> {
         });
     }
 
-    let docker = env_or("CQ_DOCKER", "docker");
-    let image = env_or("CQ_SANDBOX_IMAGE", "ceesarcode/sandbox:latest");
-    let volume = env_or("CQ_SANDBOX_VOLUME", "ceesarcode-runtime");
     let timeout = Duration::from_secs(if job.timeout_seconds == 0 {
         DEFAULT_TIMEOUT_SECONDS
     } else {
@@ -414,34 +485,27 @@ fn execute(job: &Job) -> Result<ExecutionResult> {
     } else {
         job.memory_mb
     };
-    let workdir = submission_dir.to_string_lossy().to_string();
+    let sandbox = SandboxSpec::from_job(job, &submission_dir, memory_mb);
 
     if job.mode == "run" {
-        return run_mode(
-            job, &spec, &docker, &image, &volume, &workdir, timeout, memory_mb,
-        );
+        return run_mode(job, &spec, &sandbox, &submission_dir, timeout);
     }
-    judge_mode(
-        job, &spec, &docker, &image, &volume, &workdir, timeout, memory_mb,
-    )
+    judge_mode(job, &spec, &sandbox, &submission_dir, timeout)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_mode(
     job: &Job,
     spec: &LangSpec,
-    docker: &str,
-    image: &str,
-    volume: &str,
-    workdir: &str,
+    sandbox: &SandboxSpec,
+    submission_dir: &Path,
     timeout: Duration,
-    memory_mb: u64,
 ) -> Result<ExecutionResult> {
     if spec.sql {
-        stage_problem_data(&job.problem_bundle, Path::new(workdir))?;
+        stage_problem_data(&job.problem_bundle, submission_dir)?;
     }
     let name = container_name_for(&job.submission_id, 0);
-    let argv = docker_argv(docker, image, volume, workdir, memory_mb, &name, spec.cmd);
+    let argv = docker_argv(sandbox, &name, spec.cmd);
     let out = run_container(argv, &job.stdin, timeout, &name)?;
 
     let verdict = if out.timed_out {
@@ -521,19 +585,15 @@ fn stage_problem_data(problem_bundle: &str, submission_dir: &Path) -> Result<()>
 fn judge_mode(
     job: &Job,
     spec: &LangSpec,
-    docker: &str,
-    image: &str,
-    volume: &str,
-    workdir: &str,
+    sandbox: &SandboxSpec,
+    submission_dir: &Path,
     timeout: Duration,
-    memory_mb: u64,
 ) -> Result<ExecutionResult> {
     let public = match resolve_public(Path::new(&job.problem_bundle)) {
         Some(p) => p,
         None => return Ok(error_result("Test cases not found")),
     };
 
-    let submission_dir = Path::new(workdir);
     stage_problem_data(&job.problem_bundle, submission_dir)?;
     let inputs = stage_inputs(&public, submission_dir)?;
 
@@ -591,9 +651,7 @@ fn judge_mode(
         };
 
         let container = container_name_for(&job.submission_id, index);
-        let argv = docker_argv(
-            docker, image, volume, workdir, memory_mb, &container, spec.cmd,
-        );
+        let argv = docker_argv(sandbox, &container, spec.cmd);
         let out = run_container(argv, &stdin_data, timeout, &container)?;
 
         if out.timed_out {
@@ -736,17 +794,28 @@ mod tests {
         assert!(!compare("1 2 3", "1 2"));
     }
 
+    fn test_sandbox(scope: &str, subpath: &str) -> SandboxSpec {
+        SandboxSpec {
+            docker: "docker".into(),
+            image: "ceesarcode/sandbox:latest".into(),
+            volume: "ceesarcode-runtime".into(),
+            scope: scope.into(),
+            subpath: subpath.into(),
+            workdir: if scope == "job" {
+                "/runtime".into()
+            } else {
+                format!("/runtime/{subpath}")
+            },
+            memory_mb: 256,
+            cpus: 1,
+            pids: 128,
+        }
+    }
+
     #[test]
     fn docker_argv_locks_down_the_sandbox() {
-        let argv = docker_argv(
-            "docker",
-            "ceesarcode/sandbox:latest",
-            "ceesarcode-runtime",
-            "/runtime/abc",
-            256,
-            "cq-abc-0",
-            "python3 Main.py",
-        );
+        let sandbox = test_sandbox("job", "abc");
+        let argv = docker_argv(&sandbox, "cq-abc-0", "python3 Main.py");
         let joined = argv.join(" ");
         assert!(joined.contains("--network=none"), "no network isolation");
         assert!(joined.contains("--read-only"), "rootfs must be read-only");
@@ -757,9 +826,45 @@ mod tests {
         assert!(joined.contains("--security-opt=no-new-privileges"));
         assert!(joined.contains("--memory=256m"));
         assert!(joined.contains("--pids-limit=128"));
-        assert!(joined.contains("-v ceesarcode-runtime:/runtime"));
-        assert!(joined.contains("-w /runtime/abc"));
+        assert!(joined.contains("-w /runtime"));
         assert!(joined.ends_with("python3 Main.py"));
+    }
+
+    #[test]
+    fn job_scope_mounts_only_this_submission() {
+        // Regression: the whole runtime volume was mounted, so every concurrent
+        // submission could read every other one's files.
+        let sandbox = test_sandbox("job", "abc");
+        let joined = docker_argv(&sandbox, "cq-abc-0", "python3 Main.py").join(" ");
+        assert!(
+            joined.contains("volume-subpath=abc"),
+            "mount must be scoped to the job: {joined}"
+        );
+        assert!(
+            !joined.contains("-v ceesarcode-runtime:/runtime"),
+            "whole-volume mount leaks sibling submissions"
+        );
+
+        let shared = test_sandbox("volume", "abc");
+        let shared_joined = docker_argv(&shared, "cq-abc-0", "python3 Main.py").join(" ");
+        assert!(shared_joined.contains("-v ceesarcode-runtime:/runtime"));
+    }
+
+    #[test]
+    fn blas_threads_are_pinned() {
+        // An unpinned BLAS spawns one thread per host core, which varies results and
+        // trips --pids-limit.
+        let sandbox = test_sandbox("job", "abc");
+        let joined = docker_argv(&sandbox, "cq-abc-0", "python3 Main.py").join(" ");
+        for key in [
+            "OMP_NUM_THREADS=1",
+            "OPENBLAS_NUM_THREADS=1",
+            "MKL_NUM_THREADS=1",
+            "NUMEXPR_NUM_THREADS=1",
+            "PYTHONHASHSEED=0",
+        ] {
+            assert!(joined.contains(key), "missing {key}: {joined}");
+        }
     }
 
     #[test]

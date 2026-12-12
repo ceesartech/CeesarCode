@@ -1,0 +1,13 @@
+{
+  "id": "swe",
+  "title": "Software Engineering",
+  "description": "Evaluates algorithmic problem solving, debugging, code review, system design, and AI-assisted delivery for software engineers.",
+  "rounds": [
+    "swe-unaided-coding",
+    "swe-debugging",
+    "swe-code-review",
+    "swe-system-design",
+    "swe-ai-assisted-change",
+    "swe-behavioral"
+  ]
+}
