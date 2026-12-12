@@ -88,6 +88,9 @@ func loadPool(id string) (*QuestionPool, error) {
 	if err := json.Unmarshal(raw, &pool); err != nil {
 		return nil, err
 	}
+	if err := validatePool(&pool); err != nil {
+		return nil, err
+	}
 	return &pool, nil
 }
 
@@ -112,6 +115,10 @@ func listPools() ([]QuestionPool, error) {
 		var pool QuestionPool
 		if jsonErr := json.Unmarshal(raw, &pool); jsonErr != nil {
 			log.Printf("pools: cannot parse %s: %v", entry.Name(), jsonErr)
+			continue
+		}
+		if validErr := validatePool(&pool); validErr != nil {
+			log.Printf("pools: skipping invalid %s: %v", entry.Name(), validErr)
 			continue
 		}
 		pools = append(pools, pool)
@@ -160,7 +167,8 @@ func parsePoolJSON(raw string) ([]PoolQuestion, error) {
 		return nil, fmt.Errorf("model reply is not valid JSON: %w", err)
 	}
 
-	allowed := map[string]bool{"design": true, "review": true, "written": true, "behavioral": true}
+	allowed := allowedPoolPrimitives
+	seenStatement := make(map[string]bool, len(parsed.Questions))
 	questions := make([]PoolQuestion, 0, len(parsed.Questions))
 	for _, q := range parsed.Questions {
 		title := strings.TrimSpace(q.Title)
@@ -169,6 +177,12 @@ func parsePoolJSON(raw string) ([]PoolQuestion, error) {
 		if title == "" || statement == "" {
 			continue
 		}
+		// Models repeat themselves; the same question twice would let a session draw it twice.
+		key := strings.Join(strings.Fields(strings.ToLower(statement)), " ")
+		if seenStatement[key] {
+			continue
+		}
+		seenStatement[key] = true
 		if !allowed[primitive] {
 			primitive = "design"
 		}
@@ -220,6 +234,10 @@ func handleInterviewPools(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleCreatePool(w http.ResponseWriter, r *http.Request) {
+	// Generating a pool spends provider credit, so it is an interviewer action.
+	if !requireInterviewer(w, r) {
+		return
+	}
 	var req PoolRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad request: "+err.Error())
@@ -295,6 +313,40 @@ func handleInterviewPoolRoutes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"pool": pool})
 }
 
+// poolEligible reports whether a round's statement can be replaced by a generated question.
+// A round judged against fixtures cannot, and neither can a round whose statement is bound to
+// a fixed artifact: a review diff or debug starter code only makes sense with its own prompt.
+func poolEligible(round *InterviewRound) bool {
+	return round.Evaluator == "none" && round.ReviewDiff == "" && round.StarterDir == ""
+}
+
+var allowedPoolPrimitives = map[string]bool{"design": true, "review": true, "written": true, "behavioral": true}
+
+// validatePool checks a stored pool before it is listed or drawn from, so a hand-edited or
+// truncated file cannot appear as a usable pool.
+func validatePool(pool *QuestionPool) error {
+	if pool == nil || pool.ID == "" {
+		return fmt.Errorf("pool has no id")
+	}
+	if len(pool.Questions) == 0 {
+		return fmt.Errorf("pool %s has no questions", pool.ID)
+	}
+	seen := make(map[string]bool, len(pool.Questions))
+	for i, q := range pool.Questions {
+		if q.ID == "" || strings.TrimSpace(q.Title) == "" || strings.TrimSpace(q.Statement) == "" {
+			return fmt.Errorf("pool %s question %d is incomplete", pool.ID, i)
+		}
+		if !allowedPoolPrimitives[q.Primitive] {
+			return fmt.Errorf("pool %s question %d has unknown primitive %q", pool.ID, i, q.Primitive)
+		}
+		if seen[q.ID] {
+			return fmt.Errorf("pool %s repeats question id %s", pool.ID, q.ID)
+		}
+		seen[q.ID] = true
+	}
+	return nil
+}
+
 // drawQuestions picks a distinct question per round where a pool question is allowed.
 // Executable rounds are skipped: they are judged against fixtures, and a generated question
 // has none. If the pool runs out, later rounds keep their original statement rather than
@@ -313,27 +365,22 @@ func drawQuestions(pool *QuestionPool, rounds []*InterviewRound) map[string]Pool
 	rand.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
 
 	used := make(map[string]bool)
-	next := 0
+	// Only an unused question with the same primitive may fill a round. Falling back to any
+	// primitive produced nonsense such as a behavioral question attached to a review diff.
 	take := func(primitive string) (PoolQuestion, bool) {
-		// First pass: prefer a matching primitive. Second pass: accept any unused one.
-		for pass := 0; pass < 2; pass++ {
-			for i := next; i < len(order); i++ {
-				candidate := pool.Questions[order[i]]
-				if used[candidate.ID] {
-					continue
-				}
-				if pass == 0 && candidate.Primitive != primitive {
-					continue
-				}
-				used[candidate.ID] = true
-				return candidate, true
+		for _, idx := range order {
+			candidate := pool.Questions[idx]
+			if used[candidate.ID] || candidate.Primitive != primitive {
+				continue
 			}
+			used[candidate.ID] = true
+			return candidate, true
 		}
 		return PoolQuestion{}, false
 	}
 
 	for _, round := range rounds {
-		if round.Evaluator != "none" {
+		if !poolEligible(round) {
 			continue
 		}
 		question, ok := take(round.Primitive)

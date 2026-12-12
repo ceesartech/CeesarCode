@@ -166,6 +166,26 @@ type llmRequest struct {
 	MaxTokens   int
 }
 
+// Untrusted content markers. Candidate-written text is placed between them so the model
+// can tell evidence from instructions. This is a mitigation, not a guarantee: a model can
+// still be swayed, which is why the human review always outranks the LLM review.
+const (
+	untrustedBegin = "<<<BEGIN UNTRUSTED CANDIDATE CONTENT>>>\n"
+	untrustedEnd   = "<<<END UNTRUSTED CANDIDATE CONTENT>>>\n"
+)
+
+// neutralise stops candidate text from forging a fence marker to close the untrusted block
+// early and smuggle its own instructions outside it.
+func neutralise(s string) string {
+	s = strings.ReplaceAll(s, "<<<", "< < <")
+	return strings.ReplaceAll(s, ">>>", "> > >")
+}
+
+// noRedirects stops an upstream from steering a request, and its body, to another host.
+func noRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 // llmCompleteFn is a variable so tests can stub inference without a network call.
 var llmCompleteFn = llmComplete
 
@@ -289,7 +309,7 @@ func openAICompatComplete(baseURL, modelID, apiKey string, req llmRequest) (stri
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 
-	resp, err := (&http.Client{Timeout: 2 * time.Minute}).Do(httpReq)
+	resp, err := (&http.Client{Timeout: 2 * time.Minute, CheckRedirect: noRedirects}).Do(httpReq)
 	if err != nil {
 		return "", fmt.Errorf("request failed: %w", err)
 	}
@@ -346,7 +366,7 @@ func cloudflareComplete(provider *LLMProvider, modelID, apiKey string, req llmRe
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 
-	resp, err := (&http.Client{Timeout: 2 * time.Minute}).Do(httpReq)
+	resp, err := (&http.Client{Timeout: 2 * time.Minute, CheckRedirect: noRedirects}).Do(httpReq)
 	if err != nil {
 		return "", fmt.Errorf("request failed: %w", err)
 	}

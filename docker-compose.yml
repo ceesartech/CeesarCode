@@ -23,6 +23,11 @@ services:
       - "${CQ_PUBLISH:-127.0.0.1:8080}:8080"
     environment:
       CQ_BIND: "0.0.0.0"
+      # The same spec as the port mapping above, so the server can verify it is published
+      # to loopback only before accepting an unauthenticated 0.0.0.0 bind.
+      CQ_PUBLISHED_ADDR: "${CQ_PUBLISH:-127.0.0.1:8080}"
+      # Required when CQ_PUBLISH exposes the app beyond loopback.
+      CQ_INTERVIEWER_TOKEN: "${CQ_INTERVIEWER_TOKEN:-}"
       CQ_WEB_DIR: "/app/web"
       CQ_DATA_DIR: "/app/data/problems"
       CQ_EXECUTOR: "/app/executor"
@@ -31,6 +36,15 @@ services:
       CQ_SANDBOX_VOLUME: "ceesarcode-runtime"
       EXECUTION_TIMEOUT_SECONDS: "${EXECUTION_TIMEOUT_SECONDS:-10}"
       MAX_MEMORY_MB: "${MAX_MEMORY_MB:-256}"
+      # LLM provider selection and credentials, read from the host environment. Unset keys
+      # pass through as empty and the provider simply reports itself unconfigured.
+      LLM_PROVIDER: "${LLM_PROVIDER:-}"
+      LLM_MODEL: "${LLM_MODEL:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
+      CLOUDFLARE_API_TOKEN: "${CLOUDFLARE_API_TOKEN:-}"
+      CLOUDFLARE_ACCOUNT_ID: "${CLOUDFLARE_ACCOUNT_ID:-}"
     volumes:
       # Problems and uploads persist on the host.
       - ./data:/app/data

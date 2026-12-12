@@ -6,6 +6,7 @@ import 'katex/dist/katex.min.css'
 import {
   fetchTracks,
   createInterview,
+  getInterview,
   startRound,
   saveDraft,
   runRound,
@@ -20,7 +21,9 @@ import {
   fetchPools,
   createPool,
   fetchLLMConfig,
-  setSessionLLM
+  setSessionLLM,
+  getInterviewerToken,
+  setInterviewerToken
 } from '../interviewApi'
 
 function getTheme(isDarkMode) {
@@ -173,6 +176,14 @@ function clampScore(value) {
   return num
 }
 
+function formatApiError(err, fallback) {
+  const msg = err && err.message ? err.message : ''
+  if (msg === 'interviewer token required' || msg.toLowerCase().includes('interviewer token required')) {
+    return 'Interviewer token required. Please enter the interviewer token in the session header.'
+  }
+  return msg || fallback
+}
+
 export default function InterviewSession({ isDarkMode }) {
   const theme = getTheme(Boolean(isDarkMode))
 
@@ -193,6 +204,9 @@ export default function InterviewSession({ isDarkMode }) {
   const [session, setSession] = useState(null)
   const [selectedRoundId, setSelectedRoundId] = useState('')
   const [remainingByRound, setRemainingByRound] = useState({})
+  const [interviewerToken, setInterviewerTokenState] = useState(() => getInterviewerToken())
+  const expiresAtByRoundRef = useRef({})
+  const refetchedZeroRef = useRef(new Set())
 
   const [draftsByRound, setDraftsByRound] = useState({})
   const [runResultsByRound, setRunResultsByRound] = useState({})
@@ -243,7 +257,7 @@ export default function InterviewSession({ isDarkMode }) {
       }
     } catch (err) {
       if (!mountedRef.current) return
-      setErrorMessage(err.message || 'Failed to load interview tracks.')
+      setErrorMessage(formatApiError(err, 'Failed to load interview tracks.'))
     } finally {
       if (mountedRef.current) {
         setTracksLoading(false)
@@ -257,19 +271,38 @@ export default function InterviewSession({ isDarkMode }) {
     loadLLMConfig()
   }, [])
 
+  const handleInterviewerTokenChange = (value) => {
+    setInterviewerTokenState(value)
+    setInterviewerToken(value)
+  }
+
   const applySession = (nextSession, resetEditors) => {
     setSession(nextSession)
     if (!nextSession || !Array.isArray(nextSession.rounds)) {
       return
     }
+    if (resetEditors) {
+      refetchedZeroRef.current.clear()
+    }
+    const now = Date.now()
     const nextRemaining = {}
+    const nextExpiresAt = {}
     for (let i = 0; i < nextSession.rounds.length; i++) {
       const r = nextSession.rounds[i]
       if (r && r.id) {
         const sec = typeof r.remainingSeconds === 'number' ? Math.max(0, Math.floor(r.remainingSeconds)) : 0
         nextRemaining[r.id] = sec
+        if (r.status === 'active') {
+          nextExpiresAt[r.id] = now + sec * 1000
+          if (sec > 0) {
+            refetchedZeroRef.current.delete(r.id)
+          }
+        } else {
+          refetchedZeroRef.current.delete(r.id)
+        }
       }
     }
+    expiresAtByRoundRef.current = nextExpiresAt
     setRemainingByRound(nextRemaining)
 
     setDraftsByRound((prev) => {
@@ -295,33 +328,92 @@ export default function InterviewSession({ isDarkMode }) {
     })
   }
 
+  const refreshSessionFromServer = async (sessionId) => {
+    if (!sessionId || !mountedRef.current) return
+    try {
+      const data = await getInterview(sessionId)
+      if (!mountedRef.current) return
+      if (data && data.session) {
+        applySession(data.session, false)
+      }
+    } catch (err) {
+      // Background sync failure should not disrupt active work.
+    }
+  }
+
   useEffect(() => {
     if (!session || !Array.isArray(session.rounds)) {
       return undefined
     }
-    const hasActive = session.rounds.some((r) => r && r.status === 'active')
-    if (!hasActive) {
+    const activeRounds = session.rounds.filter((r) => r && r.status === 'active')
+    if (activeRounds.length === 0) {
       return undefined
     }
-    const intervalId = setInterval(() => {
+    const tick = () => {
+      const now = Date.now()
+      const expiresMap = expiresAtByRoundRef.current
+      const updates = {}
+      let shouldRefetch = false
+      for (let i = 0; i < activeRounds.length; i++) {
+        const r = activeRounds[i]
+        const exp = expiresMap[r.id]
+        if (typeof exp !== 'number') continue
+        const computed = Math.max(0, Math.ceil((exp - now) / 1000))
+        updates[r.id] = computed
+        if (computed === 0 && !refetchedZeroRef.current.has(r.id)) {
+          refetchedZeroRef.current.add(r.id)
+          shouldRefetch = true
+        }
+      }
       setRemainingByRound((prev) => {
-        const next = { ...prev }
         let changed = false
-        for (let i = 0; i < session.rounds.length; i++) {
-          const r = session.rounds[i]
-          if (r && r.status === 'active') {
-            const cur = typeof next[r.id] === 'number' ? next[r.id] : 0
-            if (cur > 0) {
-              next[r.id] = cur - 1
-              changed = true
-            }
+        const next = { ...prev }
+        const keys = Object.keys(updates)
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i]
+          if (prev[k] !== updates[k]) {
+            next[k] = updates[k]
+            changed = true
           }
         }
         return changed ? next : prev
       })
-    }, 1000)
+      if (shouldRefetch) {
+        refreshSessionFromServer(session.id)
+      }
+    }
+    const intervalId = setInterval(tick, 1000)
     return () => clearInterval(intervalId)
   }, [session])
+
+  useEffect(() => {
+    if (!session || !session.id) {
+      return undefined
+    }
+    const sessionId = session.id
+    const handleFocus = () => {
+      refreshSessionFromServer(sessionId)
+    }
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refreshSessionFromServer(sessionId)
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleFocus)
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange)
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleFocus)
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange)
+      }
+    }
+  }, [session && session.id])
 
   const loadLLMConfig = async () => {
     try {
@@ -335,27 +427,30 @@ export default function InterviewSession({ isDarkMode }) {
       }))
     } catch (err) {
       if (!mountedRef.current) return
-      setErrorMessage(err.message || 'Failed to load the model list.')
+      setErrorMessage(formatApiError(err, 'Failed to load the model list.'))
     }
   }
 
   // Applies a provider and model to the active session. Both must be allowlisted server side.
   const handleSetLLM = async (provider, model) => {
+    if (!session || llmBusy || busyAction) return
     setLlmSelection({ provider, model })
-    if (!session || llmBusy) return
     setLlmBusy(true)
     setErrorMessage('')
     setStatusMessage('')
     try {
       const data = await setSessionLLM(session.id, provider, model)
       if (!mountedRef.current) return
-      if (data && data.session) {
-        applySession(data.session, false)
-      }
+      const updated = data && data.session ? data.session : null
+      setSession((prev) => (prev ? {
+        ...prev,
+        llmProvider: updated && updated.llmProvider ? updated.llmProvider : provider,
+        llmModel: updated && updated.llmModel ? updated.llmModel : model
+      } : prev))
       setStatusMessage(`Model set to ${provider} / ${model}.`)
     } catch (err) {
       if (!mountedRef.current) return
-      setErrorMessage(err.message || 'Failed to set the model.')
+      setErrorMessage(formatApiError(err, 'Failed to set the model.'))
     } finally {
       if (mountedRef.current) {
         setLlmBusy(false)
@@ -385,7 +480,7 @@ export default function InterviewSession({ isDarkMode }) {
       }
     } catch (err) {
       if (!mountedRef.current) return
-      setErrorMessage(err.message || 'Failed to start session.')
+      setErrorMessage(formatApiError(err, 'Failed to start session.'))
     } finally {
       if (mountedRef.current) {
         setBusyAction('')
@@ -400,7 +495,7 @@ export default function InterviewSession({ isDarkMode }) {
       setPools(Array.isArray(data && data.pools) ? data.pools : [])
     } catch (err) {
       if (!mountedRef.current) return
-      setErrorMessage(err.message || 'Failed to load question pools.')
+      setErrorMessage(formatApiError(err, 'Failed to load question pools.'))
     }
   }
 
@@ -429,7 +524,7 @@ export default function InterviewSession({ isDarkMode }) {
       }
     } catch (err) {
       if (!mountedRef.current) return
-      setErrorMessage(err.message || 'Failed to generate a question pool.')
+      setErrorMessage(formatApiError(err, 'Failed to generate a question pool.'))
     } finally {
       if (mountedRef.current) {
         setPoolBusy(false)
@@ -748,7 +843,7 @@ export default function InterviewSession({ isDarkMode }) {
       }
     } catch (err) {
       if (!mountedRef.current) return
-      setErrorMessage(err.message || 'Failed to save rating.')
+      setErrorMessage(formatApiError(err, 'Failed to save rating.'))
     } finally {
       if (mountedRef.current) {
         setBusyAction('')
@@ -775,7 +870,7 @@ export default function InterviewSession({ isDarkMode }) {
       }
     } catch (err) {
       if (!mountedRef.current) return
-      setErrorMessage(err.message || 'Failed to generate the LLM review.')
+      setErrorMessage(formatApiError(err, 'Failed to generate the LLM review.'))
     } finally {
       if (mountedRef.current) {
         setBusyAction('')
@@ -797,7 +892,7 @@ export default function InterviewSession({ isDarkMode }) {
       }
     } catch (err) {
       if (!mountedRef.current) return
-      setErrorMessage(err.message || 'Failed to load report.')
+      setErrorMessage(formatApiError(err, 'Failed to load report.'))
     } finally {
       if (mountedRef.current) {
         setBusyAction('')
@@ -820,7 +915,7 @@ export default function InterviewSession({ isDarkMode }) {
       }
     } catch (err) {
       if (!mountedRef.current) return
-      setErrorMessage(err.message || 'Failed to publish report.')
+      setErrorMessage(formatApiError(err, 'Failed to publish report.'))
     } finally {
       if (mountedRef.current) {
         setBusyAction('')
@@ -2046,6 +2141,7 @@ export default function InterviewSession({ isDarkMode }) {
                 <th style={{ padding: '8px' }}>Reasoning</th>
                 <th style={{ padding: '8px' }}>Verification</th>
                 <th style={{ padding: '8px' }}>Round Score</th>
+                <th style={{ padding: '8px' }}>Source</th>
                 <th style={{ padding: '8px' }}>State</th>
               </tr>
             </thead>
@@ -2058,6 +2154,7 @@ export default function InterviewSession({ isDarkMode }) {
                   <td style={{ padding: '8px' }}>{typeof r.reasoning === 'number' ? r.reasoning.toFixed(2) : '0.00'}</td>
                   <td style={{ padding: '8px' }}>{typeof r.verification === 'number' ? r.verification.toFixed(2) : '0.00'}</td>
                   <td style={{ padding: '8px', fontWeight: '600' }}>{typeof r.roundScore === 'number' ? r.roundScore.toFixed(2) : '0.00'}</td>
+                  <td style={{ padding: '8px' }}>{r.source || 'none'}</td>
                   <td style={{ padding: '8px' }}>{r.complete ? 'Complete' : 'Pending'}</td>
                 </tr>
               ))}
@@ -2078,7 +2175,9 @@ export default function InterviewSession({ isDarkMode }) {
             </div>
             {report.rounds.filter((r) => r.llmReview).map((r) => (
               <div key={`aid-${r.id}`} style={{ marginBottom: '10px', fontSize: '12px' }}>
-                <div style={{ fontWeight: '600', marginBottom: '2px' }}>{r.title}</div>
+                <div style={{ fontWeight: '600', marginBottom: '2px' }}>
+                  {r.title} <span style={{ fontWeight: '400', color: theme.textSecondary }}>(Scored by: {r.source || 'none'})</span>
+                </div>
                 <div style={{ color: theme.textSecondary }}>
                   LLM: reasoning {r.llmReview.dimensions ? r.llmReview.dimensions.reasoning : '-'},
                   {' '}verification {r.llmReview.dimensions ? r.llmReview.dimensions.verification : '-'},
@@ -2089,10 +2188,16 @@ export default function InterviewSession({ isDarkMode }) {
                     {r.llmReview.notes}
                   </div>
                 )}
-                <div style={{ color: theme.text, marginTop: '2px' }}>
-                  Human: reasoning {r.reasoning.toFixed(2)}, verification {r.verification.toFixed(2)}
-                  {r.notes ? ` - ${r.notes}` : ''}
-                </div>
+                {r.source === 'human' ? (
+                  <div style={{ color: theme.text, marginTop: '2px' }}>
+                    Human: reasoning {typeof r.reasoning === 'number' ? r.reasoning.toFixed(2) : '0.00'}, verification {typeof r.verification === 'number' ? r.verification.toFixed(2) : '0.00'}
+                    {r.notes ? ` - ${r.notes}` : ''}
+                  </div>
+                ) : (
+                  <div style={{ color: theme.textSecondary, marginTop: '2px' }}>
+                    No human review yet.
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -2148,6 +2253,22 @@ export default function InterviewSession({ isDarkMode }) {
           </div>
         </div>
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+            <label
+              htmlFor="cq-interviewer-token"
+              style={{ fontSize: '11px', color: theme.textSecondary, whiteSpace: 'nowrap' }}
+            >
+              Interviewer token
+            </label>
+            <input
+              id="cq-interviewer-token"
+              type="password"
+              value={interviewerToken}
+              onChange={(e) => handleInterviewerTokenChange(e.target.value)}
+              placeholder="Token"
+              style={{ ...inputStyle, padding: '6px 8px', fontSize: '12px', width: '130px' }}
+            />
+          </div>
           {llmConfig && Array.isArray(llmConfig.providers) && (
             <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
               <span style={{ fontSize: '11px', color: theme.textSecondary }}>Model</span>
@@ -2158,7 +2279,7 @@ export default function InterviewSession({ isDarkMode }) {
                   const model = provider && provider.models.length > 0 ? provider.models[0].id : ''
                   handleSetLLM(e.target.value, model)
                 }}
-                disabled={llmBusy}
+                disabled={llmBusy || Boolean(busyAction)}
                 style={{ ...inputStyle, padding: '6px 8px', fontSize: '12px', maxWidth: '190px' }}
               >
                 {llmConfig.providers.map((p) => (
@@ -2170,7 +2291,7 @@ export default function InterviewSession({ isDarkMode }) {
               <select
                 value={llmSelection.model}
                 onChange={(e) => handleSetLLM(llmSelection.provider, e.target.value)}
-                disabled={llmBusy}
+                disabled={llmBusy || Boolean(busyAction)}
                 style={{ ...inputStyle, padding: '6px 8px', fontSize: '12px', maxWidth: '210px' }}
               >
                 {((llmConfig.providers.find((p) => p.id === llmSelection.provider) || {}).models || []).map((m) => (

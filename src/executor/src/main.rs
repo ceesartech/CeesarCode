@@ -167,6 +167,41 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// Only the exact value "volume" selects whole-volume mode; any other value
+/// (including typos) fails safe to "job".
+fn resolve_scope(raw: &str) -> &'static str {
+    match raw {
+        "job" => "job",
+        "volume" => "volume",
+        other => {
+            eprintln!("executor: unrecognised CQ_SANDBOX_SCOPE={other:?}, defaulting to \"job\"");
+            "job"
+        }
+    }
+}
+
+/// Compute a sibling directory next to `submission` (e.g. `<runtime>/<subid>.checker`)
+/// so host-staged artifacts never live inside the candidate-writable submission dir.
+fn sibling_dir(submission: &Path, suffix: &str) -> PathBuf {
+    let parent = submission.parent().unwrap_or_else(|| Path::new(""));
+    let name = submission
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("submission");
+    let clean_suffix = suffix.trim_start_matches('.');
+    parent.join(format!("{name}.{clean_suffix}"))
+}
+
+struct TempDirGuard(Option<PathBuf>);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 /// Reject any path that escapes the runtime volume. Without this a caller-controlled
 /// `submission_dir` such as `/runtime/../../etc` would be mounted into the sandbox.
 fn validate_under_runtime(path: &str, runtime_dir: &str) -> Result<PathBuf> {
@@ -217,11 +252,14 @@ struct SandboxSpec {
     pids: u32,
     /// Mount the staged dataset read-only at /data.
     dataset: bool,
+    /// When true, mount only `<subpath>.checker` read-only at /check and omit /runtime and /data.
+    checker: bool,
 }
 
 impl SandboxSpec {
     fn from_job(job: &Job, submission_dir: &Path, memory_mb: u64) -> SandboxSpec {
-        let scope = env_or("CQ_SANDBOX_SCOPE", "job");
+        let raw_scope = env_or("CQ_SANDBOX_SCOPE", "job");
+        let scope = resolve_scope(&raw_scope).to_string();
         let image = if job.image.is_empty() {
             env_or("CQ_SANDBOX_IMAGE", "ceesarcode/sandbox:latest")
         } else {
@@ -254,6 +292,7 @@ impl SandboxSpec {
                 job.pids_limit
             },
             dataset: !job.dataset_dir.is_empty(),
+            checker: false,
         }
     }
 }
@@ -270,6 +309,7 @@ fn docker_argv(sandbox: &SandboxSpec, container_name: &str, cmd: &str) -> Vec<St
         "--name".into(),
         container_name.into(),
         "--network=none".into(),
+        "--log-driver=none".into(),
         format!("--memory={mem}"),
         format!("--memory-swap={mem}"),
         format!("--cpus={}", sandbox.cpus),
@@ -298,29 +338,42 @@ fn docker_argv(sandbox: &SandboxSpec, container_name: &str, cmd: &str) -> Vec<St
         argv.push(format!("{key}={value}"));
     }
 
-    // Scope the mount to this job so one submission cannot read another's files.
-    if sandbox.scope == "job" && !sandbox.subpath.is_empty() {
-        argv.push("--mount".into());
-        argv.push(format!(
-            "type=volume,source={},target=/runtime,volume-subpath={}",
-            sandbox.volume, sandbox.subpath
-        ));
+    if sandbox.checker {
+        // Checker containers mount only the isolated read-only checker directory.
+        if !sandbox.subpath.is_empty() {
+            argv.push("--mount".into());
+            argv.push(format!(
+                "type=volume,source={},target=/check,volume-subpath={}.checker,readonly",
+                sandbox.volume, sandbox.subpath
+            ));
+        }
+        argv.push("-w".into());
+        argv.push(sandbox.workdir.clone());
     } else {
-        argv.push("-v".into());
-        argv.push(format!("{}:/runtime", sandbox.volume));
-    }
+        // Scope the mount to this job so one submission cannot read another's files.
+        if sandbox.scope == "job" && !sandbox.subpath.is_empty() {
+            argv.push("--mount".into());
+            argv.push(format!(
+                "type=volume,source={},target=/runtime,volume-subpath={}",
+                sandbox.volume, sandbox.subpath
+            ));
+        } else {
+            argv.push("-v".into());
+            argv.push(format!("{}:/runtime", sandbox.volume));
+        }
 
-    argv.push("-w".into());
-    argv.push(sandbox.workdir.clone());
+        argv.push("-w".into());
+        argv.push(sandbox.workdir.clone());
 
-    // A modeling round gets its dataset read-only. It is staged inside the job directory
-    // on the volume, so no host path is needed and the source copy cannot be edited.
-    if sandbox.dataset && !sandbox.subpath.is_empty() {
-        argv.push("--mount".into());
-        argv.push(format!(
-            "type=volume,source={},target=/data,volume-subpath={}/dataset,readonly",
-            sandbox.volume, sandbox.subpath
-        ));
+        // A modeling round gets its dataset read-only from a sibling directory so it is
+        // never writable through /runtime.
+        if sandbox.dataset && !sandbox.subpath.is_empty() {
+            argv.push("--mount".into());
+            argv.push(format!(
+                "type=volume,source={},target=/data,volume-subpath={}.dataset,readonly",
+                sandbox.volume, sandbox.subpath
+            ));
+        }
     }
 
     argv.push(sandbox.image.clone());
@@ -402,6 +455,21 @@ fn run_container(
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
+                for attempt in 0..3 {
+                    let removed = Command::new(&docker)
+                        .args(["rm", "-f", &name])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if removed {
+                        break;
+                    }
+                    if attempt < 2 {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                }
                 true
             }
         }
@@ -488,16 +556,16 @@ fn compare_numeric(expected: &str, actual: &str) -> bool {
     const REL: f64 = 1e-4;
     exp.iter()
         .zip(act.iter())
-        .all(|(e, a)| (e - a).abs() <= ABS.max(REL * e.abs()))
+        .all(|(e, a)| e.is_finite() && a.is_finite() && (e - a).abs() <= ABS.max(REL * e.abs()))
 }
 
-/// Copy a dataset tree into the job directory so it can be mounted read-only at /data.
-fn stage_dataset(src: &str, submission_dir: &Path) -> Result<()> {
+/// Copy a dataset tree into a fresh sibling directory so it can be mounted read-only at /data.
+fn stage_dataset(src: &str, dest: &Path) -> Result<()> {
     let src_path = Path::new(src);
     if !src_path.is_dir() {
         bail!("dataset_dir {src} is not a directory");
     }
-    copy_tree(src_path, &submission_dir.join("dataset"))
+    copy_tree(src_path, dest)
 }
 
 fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
@@ -534,20 +602,21 @@ struct CheckerReport {
 /// than alongside the submission.
 fn run_checker(
     sandbox: &SandboxSpec,
-    submission_dir: &Path,
+    checker_dir: &Path,
     expected: &str,
     actual: &str,
     timeout: Duration,
 ) -> Result<CheckerReport> {
-    std::fs::write(submission_dir.join("expected.out"), expected)?;
-    std::fs::write(submission_dir.join("actual.out"), actual)?;
+    std::fs::write(checker_dir.join("expected.out"), expected)?;
+    std::fs::write(checker_dir.join("actual.out"), actual)?;
 
     let mut checker_sandbox = sandbox.clone();
-    checker_sandbox.workdir = "/runtime".to_string();
+    checker_sandbox.workdir = "/check".to_string();
     checker_sandbox.dataset = false;
+    checker_sandbox.checker = true;
 
     let name = container_name_for("checker", 0);
-    let cmd = "python3 /runtime/checker/checker.py --expected /runtime/expected.out --actual /runtime/actual.out";
+    let cmd = "python3 /check/checker.py --expected /check/expected.out --actual /check/actual.out";
     let argv = docker_argv(&checker_sandbox, &name, cmd);
     let out = run_container(argv, "", timeout, &name)?;
     if out.timed_out {
@@ -718,23 +787,34 @@ fn judge_mode(
         job.evaluator.clone()
     };
 
+    let mut _dataset_guard = TempDirGuard(None);
     if !job.dataset_dir.is_empty() {
-        stage_dataset(&job.dataset_dir, submission_dir)?;
+        let dataset_dest = sibling_dir(submission_dir, "dataset");
+        std::fs::create_dir(&dataset_dest)
+            .with_context(|| format!("failed to create dataset dir {}", dataset_dest.display()))?;
+        _dataset_guard = TempDirGuard(Some(dataset_dest.clone()));
+        stage_dataset(&job.dataset_dir, &dataset_dest)?;
     }
 
     // A metric or benchmark round is graded by the problem's trusted checker, which is
-    // staged next to the submission so the checker container can read it.
-    if evaluator == "metric" || evaluator == "benchmark" {
+    // staged in a fresh sibling directory so the submission can never read or modify it.
+    let mut _checker_guard = TempDirGuard(None);
+    let checker_dir = if evaluator == "metric" || evaluator == "benchmark" {
         let checker_src = Path::new(&job.problem_bundle)
             .join("checker")
             .join("checker.py");
         if !checker_src.exists() {
             return Ok(error_result("Checker script not found"));
         }
-        let dest = submission_dir.join("checker");
-        std::fs::create_dir_all(&dest)?;
-        std::fs::copy(&checker_src, dest.join("checker.py"))?;
-    }
+        let dir = sibling_dir(submission_dir, "checker");
+        std::fs::create_dir(&dir)
+            .with_context(|| format!("failed to create checker dir {}", dir.display()))?;
+        _checker_guard = TempDirGuard(Some(dir.clone()));
+        std::fs::copy(&checker_src, dir.join("checker.py"))?;
+        Some(dir)
+    } else {
+        None
+    };
 
     // Non-SQL tests are driven by .in files. SQL tests have no stdin, so they are driven by
     // the expected .out files and the database staged above.
@@ -816,9 +896,21 @@ fn judge_mode(
         let passed = match evaluator.as_str() {
             "numeric" => compare_numeric(&expected, &out.stdout),
             "metric" | "benchmark" => {
-                match run_checker(sandbox, submission_dir, &expected, &out.stdout, timeout) {
+                let dir = checker_dir
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("checker dir missing"))?;
+                match run_checker(sandbox, dir, &expected, &out.stdout, timeout) {
                     Ok(report) => report.ok,
-                    Err(_) => false,
+                    Err(err) => {
+                        results.push(TestResult {
+                            name: name.clone(),
+                            status: "IE".into(),
+                            time_ms: out.elapsed_ms,
+                            message: format!("Checker failed: {err}"),
+                        });
+                        verdict = "Error";
+                        continue;
+                    }
                 }
             }
             _ => compare(&expected, &out.stdout),
@@ -965,6 +1057,7 @@ mod tests {
             cpus: 1,
             pids: 128,
             dataset: false,
+            checker: false,
         }
     }
 
@@ -974,6 +1067,10 @@ mod tests {
         let argv = docker_argv(&sandbox, "cq-abc-0", "python3 Main.py");
         let joined = argv.join(" ");
         assert!(joined.contains("--network=none"), "no network isolation");
+        assert!(
+            joined.contains("--log-driver=none"),
+            "daemon logging must be disabled"
+        );
         assert!(joined.contains("--read-only"), "rootfs must be read-only");
         assert!(
             joined.contains("--cap-drop=ALL"),
@@ -1042,13 +1139,73 @@ mod tests {
         sandbox.dataset = true;
         let joined = docker_argv(&sandbox, "cq-abc-0", "python3 Main.py").join(" ");
         assert!(
-            joined.contains("target=/data,volume-subpath=abc/dataset,readonly"),
+            joined.contains("target=/data,volume-subpath=abc.dataset,readonly"),
             "dataset must be read-only at /data: {joined}"
+        );
+        assert!(
+            !joined.contains("abc/dataset"),
+            "writable dataset alias under submission dir must not be mounted: {joined}"
         );
 
         let plain = test_sandbox("job", "abc");
         let plain_joined = docker_argv(&plain, "cq-abc-0", "python3 Main.py").join(" ");
         assert!(!plain_joined.contains("target=/data"));
+    }
+
+    #[test]
+    fn resolve_scope_defaults_unknown_to_job() {
+        assert_eq!(resolve_scope("job"), "job");
+        assert_eq!(resolve_scope("volume"), "volume");
+        assert_eq!(resolve_scope("vol"), "job");
+        assert_eq!(resolve_scope("VOLUME"), "job");
+        assert_eq!(resolve_scope(""), "job");
+    }
+
+    #[test]
+    fn numeric_compare_rejects_non_finite() {
+        assert!(!compare_numeric("nan", "nan"));
+        assert!(!compare_numeric("1.0", "nan"));
+        assert!(!compare_numeric("nan", "1.0"));
+        assert!(!compare_numeric("inf", "inf"));
+        assert!(!compare_numeric("inf", "1.0"));
+        assert!(!compare_numeric("1.0", "inf"));
+        assert!(!compare_numeric("-inf", "-inf"));
+        assert!(!compare_numeric("1.0", "-inf"));
+    }
+
+    #[test]
+    fn sibling_dir_is_outside_submission_dir() {
+        let submission = Path::new("/runtime/sub-123");
+        let checker = sibling_dir(submission, "checker");
+        assert_eq!(checker, Path::new("/runtime/sub-123.checker"));
+        assert!(!checker.starts_with(submission));
+        assert_eq!(checker.parent(), submission.parent());
+
+        let dataset = sibling_dir(submission, ".dataset");
+        assert_eq!(dataset, Path::new("/runtime/sub-123.dataset"));
+        assert!(!dataset.starts_with(submission));
+    }
+
+    #[test]
+    fn checker_sandbox_mounts_only_checker_dir_readonly() {
+        let mut sandbox = test_sandbox("job", "abc");
+        sandbox.dataset = true;
+        sandbox.checker = true;
+        sandbox.workdir = "/check".to_string();
+        let joined = docker_argv(
+            &sandbox,
+            "cq-checker-0",
+            "python3 /check/checker.py --expected /check/expected.out --actual /check/actual.out",
+        )
+        .join(" ");
+        assert!(joined.contains("target=/check,volume-subpath=abc.checker,readonly"));
+        assert!(!joined.contains("target=/runtime"));
+        assert!(!joined.contains("target=/data"));
+
+        let candidate = test_sandbox("job", "abc");
+        let candidate_joined = docker_argv(&candidate, "cq-abc-0", "python3 Main.py").join(" ");
+        assert!(!candidate_joined.contains("target=/check"));
+        assert!(!candidate_joined.contains("abc.checker"));
     }
 
     #[test]

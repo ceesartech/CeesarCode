@@ -67,7 +67,9 @@ func initConfig() {
 
 	// Container layout is set by the image; these defaults keep native runs working.
 	dataDir = getEnv("CQ_DATA_DIR", "./data/problems")
-	distDir = getEnv("CQ_WEB_DIR", "./")
+	// Empty means auto-detect a built frontend. It never defaults to the working directory,
+	// which in a native run is the repository root and would expose private fixtures.
+	distDir = getEnv("CQ_WEB_DIR", "")
 
 	log.Printf("CeesarCode starting in %s environment", config.AppEnv)
 	log.Printf("Config: Bind=%s Port=%s ExecutorMode=%s LogLevel=%s", config.Bind, config.Port, config.ExecutorMode, config.LogLevel)
@@ -256,6 +258,13 @@ func runtimeDir() string {
 
 // callExecutor runs one job through the sandboxed executor binary and returns its raw JSON.
 func callExecutor(job ExecJob) ([]byte, error) {
+	// Bound concurrent containers so a burst of requests cannot exhaust the host.
+	release, err := acquireExecSlot(30 * time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	jb, err := json.Marshal(job)
 	if err != nil {
 		return nil, fmt.Errorf("marshal job: %w", err)
@@ -328,11 +337,16 @@ type AgentResponse struct {
 }
 
 var dataDir = "./data/problems"
-var distDir = "./"
+var distDir = ""
 
 func main() {
 	// Initialize configuration from environment
 	initConfig()
+
+	if err := validateStartupSecurity(config.Bind); err != nil {
+		log.Fatal(err)
+	}
+	initExecSlots(config.MaxConcurrentExecutions)
 
 	mux := http.NewServeMux()
 
@@ -380,11 +394,25 @@ func main() {
 	mux.HandleFunc("/api/v1/interviews", handleInterviewsRoot)
 	mux.HandleFunc("/api/v1/interviews/", handleInterviewRoutes)
 
-	mux.Handle("/", http.FileServer(http.Dir(distDir)))
+	// Static assets only from a validated frontend build. If none is found the API still
+	// serves, but nothing is exposed from the working directory.
+	webRoot, webErr := resolveWebRoot(distDir)
+	if webErr != nil {
+		log.Printf("static assets disabled: %v", webErr)
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "frontend not built", http.StatusNotFound)
+		})
+	} else {
+		log.Printf("serving static assets from %s", webRoot)
+		mux.Handle("/", staticHandler(webRoot))
+	}
 
 	addr := config.Bind + ":" + config.Port
 	log.Printf("CeesarCode server starting on %s (env: %s)", addr, config.AppEnv)
-	log.Fatal(http.ListenAndServe(addr, mux))
+	if interviewerToken() == "" {
+		log.Printf("interviewer actions are unauthenticated (local practice mode); set CQ_INTERVIEWER_TOKEN to require a token")
+	}
+	log.Fatal(newServer(addr, limitBodies(mux)).ListenAndServe())
 }
 
 // healthCheck returns server health status

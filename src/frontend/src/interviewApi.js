@@ -1,7 +1,39 @@
 const BASE_URL = '/api/v1/interviews'
+const INTERVIEWER_TOKEN_KEY = 'cq_interviewer_token'
+
+export function getInterviewerToken() {
+  try {
+    if (typeof sessionStorage === 'undefined') {
+      return ''
+    }
+    return sessionStorage.getItem(INTERVIEWER_TOKEN_KEY) || ''
+  } catch (err) {
+    return ''
+  }
+}
+
+export function setInterviewerToken(token) {
+  try {
+    if (typeof sessionStorage === 'undefined') {
+      return
+    }
+    if (token) {
+      sessionStorage.setItem(INTERVIEWER_TOKEN_KEY, token)
+    } else {
+      sessionStorage.removeItem(INTERVIEWER_TOKEN_KEY)
+    }
+  } catch (err) {
+    // Ignore storage errors in restricted environments.
+  }
+}
 
 async function request(url, options) {
-  const response = await fetch(url, options)
+  const token = getInterviewerToken()
+  const headers = { ...(options && options.headers ? options.headers : {}) }
+  if (token) {
+    headers['X-Interviewer-Token'] = token
+  }
+  const response = await fetch(url, { ...(options || {}), headers })
   let data = null
   try {
     data = await response.json()
