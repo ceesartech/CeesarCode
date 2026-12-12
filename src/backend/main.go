@@ -370,6 +370,11 @@ func main() {
 	// The AI provider allowlist and current selection.
 	mux.HandleFunc("/api/v1/llm/config", handleLLMConfig)
 
+	// Generated question pools. Registered before the session routes so the more specific
+	// pattern wins.
+	mux.HandleFunc("/api/v1/interviews/pools", handleInterviewPools)
+	mux.HandleFunc("/api/v1/interviews/pools/", handleInterviewPoolRoutes)
+
 	// Interview mode: timed, server-owned sessions over the same sandbox.
 	mux.HandleFunc("/api/v1/interviews/tracks", handleInterviewTracks)
 	mux.HandleFunc("/api/v1/interviews", handleInterviewsRoot)

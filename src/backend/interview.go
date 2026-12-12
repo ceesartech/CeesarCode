@@ -146,6 +146,10 @@ type InterviewRound struct {
 	// ReviewLines is the fixed diff, snapshotted so a later fixture edit cannot rewrite
 	// a session already in progress.
 	ReviewLines []string `json:"reviewLines,omitempty"`
+	// DrawnQuestionID and DrawnQuestionTitle record when a round's statement came from a
+	// generated question pool, so a report can say where the question came from.
+	DrawnQuestionID    string `json:"drawnQuestionId,omitempty"`
+	DrawnQuestionTitle string `json:"drawnQuestionTitle,omitempty"`
 	// DefenseMinutes is the trailing unaided window in which AI assistance is closed.
 	DefenseMinutes   int                    `json:"defenseMinutes,omitempty"`
 	Status           string                 `json:"status"`
@@ -174,9 +178,12 @@ type InterviewSession struct {
 	PublishedAt    string `json:"publishedAt,omitempty"`
 	// LLMProvider and LLMModel override the operator default for this session only. They
 	// must name an allowlisted pair; anything else falls back to the default.
-	LLMProvider string            `json:"llmProvider,omitempty"`
-	LLMModel    string            `json:"llmModel,omitempty"`
-	Rounds      []*InterviewRound `json:"rounds"`
+	LLMProvider string `json:"llmProvider,omitempty"`
+	LLMModel    string `json:"llmModel,omitempty"`
+	// PoolID and PoolLabel record which generated question pool this session drew from.
+	PoolID    string            `json:"poolId,omitempty"`
+	PoolLabel string            `json:"poolLabel,omitempty"`
+	Rounds    []*InterviewRound `json:"rounds"`
 	// AssistantTurns is the server-owned transcript. The client never supplies history.
 	AssistantTurns []AssistantTurn `json:"assistantTurns,omitempty"`
 	// AssistantDecisions records what the candidate did with each suggestion.
@@ -493,6 +500,9 @@ func handleInterviewsRoot(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Track          string `json:"track"`
 		CandidateLabel string `json:"candidateLabel,omitempty"`
+		// PoolID optionally draws each non-executable round's statement from a generated
+		// pool instead of the static template.
+		PoolID string `json:"poolId,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad request: "+err.Error())
@@ -560,6 +570,18 @@ func handleInterviewsRoot(w http.ResponseWriter, r *http.Request) {
 		}
 		hydrateRoundArtifacts(round)
 		session.Rounds = append(session.Rounds, round)
+	}
+
+	// A pool replaces the statement of rounds that are not judged against fixtures.
+	if req.PoolID != "" {
+		pool, poolErr := loadPool(req.PoolID)
+		if poolErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "unknown question pool")
+			return
+		}
+		session.PoolID = pool.ID
+		session.PoolLabel = pool.Label
+		drawQuestions(pool, session.Rounds)
 	}
 
 	interviewMu.Lock()

@@ -29,10 +29,13 @@ export function fetchTracks() {
   return request(`${BASE_URL}/tracks`, { method: 'GET' })
 }
 
-export function createInterview(track, candidateLabel) {
+export function createInterview(track, candidateLabel, poolId) {
   const payload = { track }
   if (candidateLabel && candidateLabel.trim()) {
     payload.candidateLabel = candidateLabel.trim()
+  }
+  if (poolId) {
+    payload.poolId = poolId
   }
   return postJson(BASE_URL, payload)
 }
@@ -102,6 +105,14 @@ export function summarizeNotes(id, rid) {
     `${BASE_URL}/${encodeURIComponent(id)}/rounds/${encodeURIComponent(rid)}/notes-summary`,
     {}
   )
+}
+
+export function fetchPools() {
+  return request(`${BASE_URL}/pools`, { method: 'GET' })
+}
+
+export function createPool(payload) {
+  return postJson(`${BASE_URL}/pools`, payload)
 }
 
 export function getReport(id) {

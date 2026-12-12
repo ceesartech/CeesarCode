@@ -240,6 +240,7 @@ export default function InterviewSession({ isDarkMode }) {
 
   useEffect(() => {
     loadTrackList()
+    loadPools()
   }, [])
 
   const applySession = (nextSession, resetEditors) => {
@@ -314,7 +315,7 @@ export default function InterviewSession({ isDarkMode }) {
     setErrorMessage('')
     setStatusMessage('')
     try {
-      const data = await createInterview(selectedTrackId, candidateLabel)
+      const data = await createInterview(selectedTrackId, candidateLabel, selectedPoolId)
       if (!mountedRef.current) return
       const created = data && data.session ? data.session : null
       if (!created) {
@@ -325,12 +326,59 @@ export default function InterviewSession({ isDarkMode }) {
       setShowReport(false)
       const firstRounds = Array.isArray(created.rounds) ? created.rounds : []
       setSelectedRoundId(firstRounds.length > 0 ? firstRounds[0].id : '')
+      if (created.poolLabel) {
+        setStatusMessage(`Drew questions from pool: ${created.poolLabel}`)
+      }
     } catch (err) {
       if (!mountedRef.current) return
       setErrorMessage(err.message || 'Failed to start session.')
     } finally {
       if (mountedRef.current) {
         setBusyAction('')
+      }
+    }
+  }
+
+  const loadPools = async () => {
+    try {
+      const data = await fetchPools()
+      if (!mountedRef.current) return
+      setPools(Array.isArray(data && data.pools) ? data.pools : [])
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to load question pools.')
+    }
+  }
+
+  const handleCreatePool = async () => {
+    if (poolBusy) return
+    if (!poolForm.company.trim() || !poolForm.role.trim() || !poolForm.level.trim()) {
+      setErrorMessage('Company, role and level are required to generate a pool.')
+      return
+    }
+    setPoolBusy(true)
+    setErrorMessage('')
+    setStatusMessage('')
+    try {
+      const data = await createPool({
+        company: poolForm.company.trim(),
+        role: poolForm.role.trim(),
+        level: poolForm.level.trim(),
+        count: parseInt(poolForm.count, 10) || 5
+      })
+      if (!mountedRef.current) return
+      const pool = data && data.pool
+      await loadPools()
+      if (pool && pool.id) {
+        setSelectedPoolId(pool.id)
+        setStatusMessage(`Generated ${pool.questions ? pool.questions.length : 0} questions for ${pool.label}.`)
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setErrorMessage(err.message || 'Failed to generate a question pool.')
+    } finally {
+      if (mountedRef.current) {
+        setPoolBusy(false)
       }
     }
   }
@@ -922,6 +970,112 @@ export default function InterviewSession({ isDarkMode }) {
                   {busyAction === 'create' ? 'Starting...' : 'Start Session'}
                 </button>
               </div>
+            </div>
+          )}
+
+          {/* Question pool: generate once from the same form fields as the practice
+              generator, then draw a random set per session. */}
+          {!session && (
+            <div style={{
+              padding: '16px',
+              borderRadius: '8px',
+              border: `1px solid ${theme.border}`,
+              backgroundColor: theme.surface,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '12px'
+            }}>
+              <div>
+                <div style={{ fontSize: '15px', fontWeight: '700', marginBottom: '4px' }}>Question Pool</div>
+                <div style={{ fontSize: '12px', color: theme.textSecondary }}>
+                  Generate a set of questions, then each session draws a random one for every round
+                  that is not judged against test fixtures. Executable rounds keep their fixture-backed
+                  question, because a generated question has no test cases.
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '10px' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '4px', color: theme.textSecondary }}>Company</label>
+                  <input
+                    type="text"
+                    value={poolForm.company}
+                    onChange={(e) => setPoolForm({ ...poolForm, company: e.target.value })}
+                    placeholder="e.g. Canva"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '4px', color: theme.textSecondary }}>Role</label>
+                  <input
+                    type="text"
+                    value={poolForm.role}
+                    onChange={(e) => setPoolForm({ ...poolForm, role: e.target.value })}
+                    placeholder="e.g. ML Engineer"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '4px', color: theme.textSecondary }}>Level</label>
+                  <input
+                    type="text"
+                    value={poolForm.level}
+                    onChange={(e) => setPoolForm({ ...poolForm, level: e.target.value })}
+                    placeholder="e.g. Senior"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', marginBottom: '4px', color: theme.textSecondary }}>Questions</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={poolForm.count}
+                    onChange={(e) => setPoolForm({ ...poolForm, count: e.target.value })}
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  onClick={handleCreatePool}
+                  disabled={poolBusy}
+                  style={buttonStyle('primary', poolBusy)}
+                >
+                  {poolBusy ? 'Generating...' : 'Generate pool'}
+                </button>
+                <button
+                  type="button"
+                  onClick={loadPools}
+                  disabled={poolBusy}
+                  style={buttonStyle('secondary', poolBusy)}
+                >
+                  Refresh list
+                </button>
+                {pools.length > 0 && (
+                  <select
+                    value={selectedPoolId}
+                    onChange={(e) => setSelectedPoolId(e.target.value)}
+                    style={{ ...inputStyle, maxWidth: '320px' }}
+                  >
+                    <option value="">No pool (static questions)</option>
+                    {pools.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label} ({p.count})
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              {pools.length === 0 && (
+                <div style={{ fontSize: '12px', color: theme.textSecondary }}>
+                  No pools yet. Generating one needs a configured provider key on the server.
+                </div>
+              )}
             </div>
           )}
         </div>

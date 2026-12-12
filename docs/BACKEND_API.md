@@ -795,6 +795,58 @@ mounts the entire runtime volume, so a submission can read every other submissio
 directory that exists on the volume at that moment, and cross-submission isolation is
 lost. Keep the default `job` for interview use.
 
+### LLM Providers
+
+The AI features share one allowlisted provider and model. Keys come from the environment
+only; no response ever contains any part of a key.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `LLM_PROVIDER` | `gemini` | One of `gemini`, `openai`, `openrouter`, `cloudflare`. Falls back to `gemini` when unset or unknown. |
+| `LLM_MODEL` | first model of the provider | Must be one of that provider's allowlisted models, or the default is used. |
+| `GEMINI_API_KEY` | none | Google AI Studio key. |
+| `OPENAI_API_KEY` | none | OpenAI key. |
+| `OPENROUTER_API_KEY` | none | OpenRouter key. |
+| `CLOUDFLARE_API_TOKEN` | none | Workers AI token. |
+| `CLOUDFLARE_ACCOUNT_ID` | none | Required in addition to the token for Workers AI. |
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/v1/llm/config` | Allowlist, current default, and a per-provider `configured` boolean. |
+| `POST` | `/api/v1/interviews/{id}/llm` | Per-session provider and model override. Both must be allowlisted. |
+
+### Question Pools
+
+A pool is a stored set of generated questions. Creating a session with `poolId` draws a
+distinct question for every round that is **not** judged against fixtures. Executable
+rounds keep their fixture-backed statement, because a generated question has no test
+cases, and drawing one would create a round that can never be scored.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/v1/interviews/pools` | List pools: id, label, count, generation time, provider and model. |
+| `POST` | `/api/v1/interviews/pools` | Generate a pool from `company`, `role`, `level`, `count` (max 20), plus optional `interviewType`, `questionType`, `jobSummary`. Returns `201` with the pool. |
+| `GET` | `/api/v1/interviews/pools/{id}` | Read one pool with its questions. |
+
+Pools are stored as `data/interviews/pools/<id>.json`. A generation failure returns `502`
+and stores nothing, so a partial pool can never be drawn from. A round that drew a question
+records `drawnQuestionId` and `drawnQuestionTitle`; the session records `poolId` and
+`poolLabel`.
+
+```json
+{
+  "id": "7c2f...",
+  "label": "Canva ML Engineer Senior",
+  "request": { "company": "Canva", "role": "ML Engineer", "level": "Senior", "count": 4 },
+  "questions": [
+    { "id": "a1", "title": "Design a rate limiter", "statement": "...", "primitive": "design" }
+  ],
+  "provider": "gemini",
+  "model": "gemini-2.5-flash",
+  "generatedAt": "2026-12-11T22:10:00Z"
+}
+```
+
 ---
 
 ## Request/Response Formats

@@ -1,0 +1,352 @@
+package main
+
+// Question pools: generate a set of questions once from the existing generation form, keep
+// them on disk, and draw from the pool per session so the interview is not the same static
+// statement every time.
+//
+// Pool questions replace the statement of non-executable rounds (design, review, written,
+// behavioral). Executable rounds keep their fixture-backed statement, because a judge needs
+// matching test cases and a generated question has none. Claiming otherwise would produce a
+// round that can never be scored.
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// PoolQuestion is one generated question. Primitive decides which rounds it may fill.
+type PoolQuestion struct {
+	ID        string   `json:"id"`
+	Title     string   `json:"title"`
+	Statement string   `json:"statement"`
+	Primitive string   `json:"primitive"`
+	Rubric    []string `json:"rubric,omitempty"`
+}
+
+// PoolRequest is the subset of the generation form a pool records for provenance.
+type PoolRequest struct {
+	Company       string `json:"company"`
+	Role          string `json:"role"`
+	Level         string `json:"level"`
+	InterviewType string `json:"interviewType,omitempty"`
+	QuestionType  string `json:"questionType,omitempty"`
+	JobSummary    string `json:"jobSummary,omitempty"`
+	Count         int    `json:"count"`
+}
+
+// QuestionPool is one stored set of questions.
+type QuestionPool struct {
+	ID          string         `json:"id"`
+	Label       string         `json:"label"`
+	Request     PoolRequest    `json:"request"`
+	Questions   []PoolQuestion `json:"questions"`
+	Provider    string         `json:"provider,omitempty"`
+	Model       string         `json:"model,omitempty"`
+	GeneratedAt string         `json:"generatedAt"`
+}
+
+func poolsDir() string {
+	return filepath.Join(interviewRoot(), "pools")
+}
+
+func savePool(pool *QuestionPool) error {
+	dir := poolsDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(pool, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, pool.ID+".json.tmp")
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, pool.ID+".json"))
+}
+
+func loadPool(id string) (*QuestionPool, error) {
+	path, err := safeJoin(poolsDir(), id+".json")
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var pool QuestionPool
+	if err := json.Unmarshal(raw, &pool); err != nil {
+		return nil, err
+	}
+	return &pool, nil
+}
+
+func listPools() ([]QuestionPool, error) {
+	entries, err := os.ReadDir(poolsDir())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var pools []QuestionPool
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		raw, readErr := os.ReadFile(filepath.Join(poolsDir(), entry.Name()))
+		if readErr != nil {
+			log.Printf("pools: cannot read %s: %v", entry.Name(), readErr)
+			continue
+		}
+		var pool QuestionPool
+		if jsonErr := json.Unmarshal(raw, &pool); jsonErr != nil {
+			log.Printf("pools: cannot parse %s: %v", entry.Name(), jsonErr)
+			continue
+		}
+		pools = append(pools, pool)
+	}
+	sort.Slice(pools, func(i, j int) bool { return pools[i].GeneratedAt > pools[j].GeneratedAt })
+	return pools, nil
+}
+
+// buildPoolPrompt asks for a strict JSON array so the reply is machine readable. Only the
+// form fields are sent: no candidate data and no fixtures.
+func buildPoolPrompt(req PoolRequest) string {
+	var b strings.Builder
+	b.WriteString("Generate interview questions for a technical interview.\n")
+	b.WriteString("Each question must be self-contained, answerable in a written response, and free of trick wording.\n\n")
+	fmt.Fprintf(&b, "Company: %s\nRole: %s\nLevel: %s\n", req.Company, req.Role, req.Level)
+	if req.InterviewType != "" {
+		fmt.Fprintf(&b, "Interview type: %s\n", req.InterviewType)
+	}
+	if req.JobSummary != "" {
+		fmt.Fprintf(&b, "Role summary: %s\n", req.JobSummary)
+	}
+	fmt.Fprintf(&b, "Number of questions: %d\n\n", req.Count)
+	b.WriteString("For each question choose primitive from: design, review, written, behavioral.\n")
+	b.WriteString("Use design for architecture, review for critiquing an approach or diff, ")
+	b.WriteString("written for math or analysis, behavioral for experience questions.\n\n")
+	b.WriteString("Reply with ONLY a JSON object, no prose and no code fences:\n")
+	b.WriteString(`{"questions":[{"title":"<short title>","statement":"<2 to 5 sentences>","primitive":"<design|review|written|behavioral>"}]}`)
+	return b.String()
+}
+
+// parsePoolJSON takes the outermost braces and keeps only usable questions.
+func parsePoolJSON(raw string) ([]PoolQuestion, error) {
+	start := strings.Index(raw, "{")
+	end := strings.LastIndex(raw, "}")
+	if start < 0 || end <= start {
+		return nil, fmt.Errorf("no JSON object in model reply")
+	}
+	var parsed struct {
+		Questions []struct {
+			Title     string `json:"title"`
+			Statement string `json:"statement"`
+			Primitive string `json:"primitive"`
+		} `json:"questions"`
+	}
+	if err := json.Unmarshal([]byte(raw[start:end+1]), &parsed); err != nil {
+		return nil, fmt.Errorf("model reply is not valid JSON: %w", err)
+	}
+
+	allowed := map[string]bool{"design": true, "review": true, "written": true, "behavioral": true}
+	questions := make([]PoolQuestion, 0, len(parsed.Questions))
+	for _, q := range parsed.Questions {
+		title := strings.TrimSpace(q.Title)
+		statement := strings.TrimSpace(q.Statement)
+		primitive := strings.ToLower(strings.TrimSpace(q.Primitive))
+		if title == "" || statement == "" {
+			continue
+		}
+		if !allowed[primitive] {
+			primitive = "design"
+		}
+		questions = append(questions, PoolQuestion{
+			ID:        uuid.NewString(),
+			Title:     title,
+			Statement: statement,
+			Primitive: primitive,
+		})
+	}
+	if len(questions) == 0 {
+		return nil, fmt.Errorf("model returned no usable questions")
+	}
+	return questions, nil
+}
+
+// handleInterviewPools creates a pool or lists the stored ones.
+func handleInterviewPools(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		pools, err := listPools()
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		type poolView struct {
+			ID          string `json:"id"`
+			Label       string `json:"label"`
+			Count       int    `json:"count"`
+			GeneratedAt string `json:"generatedAt"`
+			Provider    string `json:"provider,omitempty"`
+			Model       string `json:"model,omitempty"`
+		}
+		views := make([]poolView, 0, len(pools))
+		for _, p := range pools {
+			views = append(views, poolView{
+				ID: p.ID, Label: p.Label, Count: len(p.Questions),
+				GeneratedAt: p.GeneratedAt, Provider: p.Provider, Model: p.Model,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"pools": views})
+
+	case http.MethodPost:
+		handleCreatePool(w, r)
+
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "GET or POST only")
+	}
+}
+
+func handleCreatePool(w http.ResponseWriter, r *http.Request) {
+	var req PoolRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad request: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Company) == "" || strings.TrimSpace(req.Role) == "" || strings.TrimSpace(req.Level) == "" {
+		writeJSONError(w, http.StatusBadRequest, "company, role and level are required")
+		return
+	}
+	if req.Count <= 0 {
+		req.Count = 5
+	}
+	if req.Count > 20 {
+		writeJSONError(w, http.StatusBadRequest, "count must be 20 or fewer")
+		return
+	}
+
+	// The pool uses the server-side provider layer, never a client-supplied key.
+	providerID, modelID := defaultLLMSelection()
+	raw, err := llmCompleteFn(providerID, modelID, llmRequest{
+		System:      "You write realistic, fair technical interview questions.",
+		Prompt:      buildPoolPrompt(req),
+		Temperature: 0.7,
+	})
+	if err != nil {
+		// Nothing is stored on failure, so a partial pool can never be drawn from.
+		writeJSONError(w, http.StatusBadGateway, "question generation failed: "+err.Error())
+		return
+	}
+	questions, err := parsePoolJSON(raw)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "question generation failed: "+err.Error())
+		return
+	}
+
+	label := fmt.Sprintf("%s %s %s", req.Company, req.Role, req.Level)
+	pool := &QuestionPool{
+		ID:          uuid.NewString(),
+		Label:       label,
+		Request:     req,
+		Questions:   questions,
+		Provider:    providerID,
+		Model:       modelID,
+		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+
+	interviewMu.Lock()
+	err = savePool(pool)
+	interviewMu.Unlock()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]interface{}{"pool": pool})
+}
+
+// handleInterviewPoolRoutes serves one pool by id.
+func handleInterviewPoolRoutes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
+	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/interviews/pools/"), "/")
+	if id == "" || strings.Contains(id, "/") {
+		writeJSONError(w, http.StatusNotFound, "not found")
+		return
+	}
+	pool, err := loadPool(id)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "pool not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"pool": pool})
+}
+
+// drawQuestions picks a distinct question per round where a pool question is allowed.
+// Executable rounds are skipped: they are judged against fixtures, and a generated question
+// has none. If the pool runs out, later rounds keep their original statement rather than
+// repeating a question the candidate has already seen.
+func drawQuestions(pool *QuestionPool, rounds []*InterviewRound) map[string]PoolQuestion {
+	drawn := make(map[string]PoolQuestion)
+	if pool == nil || len(pool.Questions) == 0 {
+		return drawn
+	}
+
+	// Shuffle once so the draw is random but stable within a session.
+	order := make([]int, len(pool.Questions))
+	for i := range order {
+		order[i] = i
+	}
+	rand.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+
+	used := make(map[string]bool)
+	next := 0
+	take := func(primitive string) (PoolQuestion, bool) {
+		// First pass: prefer a matching primitive. Second pass: accept any unused one.
+		for pass := 0; pass < 2; pass++ {
+			for i := next; i < len(order); i++ {
+				candidate := pool.Questions[order[i]]
+				if used[candidate.ID] {
+					continue
+				}
+				if pass == 0 && candidate.Primitive != primitive {
+					continue
+				}
+				used[candidate.ID] = true
+				return candidate, true
+			}
+		}
+		return PoolQuestion{}, false
+	}
+
+	for _, round := range rounds {
+		if round.Evaluator != "none" {
+			continue
+		}
+		question, ok := take(round.Primitive)
+		if !ok {
+			continue
+		}
+		drawn[round.ID] = question
+		round.Statement = question.Statement
+		if len(question.Rubric) > 0 {
+			round.Rubric = question.Rubric
+		}
+		round.DrawnQuestionID = question.ID
+		round.DrawnQuestionTitle = question.Title
+	}
+	return drawn
+}
