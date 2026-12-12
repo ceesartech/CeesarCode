@@ -367,6 +367,9 @@ func main() {
 	mux.HandleFunc("/api/v1/agent/pair-programming", handlePairProgramming)
 	mux.HandleFunc("/api/v1/agent/system-design", handleSystemDesign)
 
+	// The AI provider allowlist and current selection.
+	mux.HandleFunc("/api/v1/llm/config", handleLLMConfig)
+
 	// Interview mode: timed, server-owned sessions over the same sandbox.
 	mux.HandleFunc("/api/v1/interviews/tracks", handleInterviewTracks)
 	mux.HandleFunc("/api/v1/interviews", handleInterviewsRoot)

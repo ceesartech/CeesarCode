@@ -1,0 +1,388 @@
+package main
+
+// One provider layer for every AI feature: the candidate assistant, the LLM interviewer
+// review, note summarisation and question generation all go through llmComplete, so a
+// session has exactly one provider and model.
+//
+// Shapes here are taken from provider documentation, not guessed:
+//   Gemini        native SDK, model.GenerateContent
+//   OpenAI        POST {base}/chat/completions, bearer auth
+//   OpenRouter    same as OpenAI, base https://openrouter.ai/api/v1
+//   Workers AI    POST /accounts/{id}/ai/run/{model}, bearer auth, reply at result.response
+//
+// Anthropic is deliberately absent: its OpenAI-compatible surface is not verified here, and
+// an unverified integration is worse than a missing one.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/google/generative-ai-go/genai"
+	"google.golang.org/api/option"
+)
+
+// LLMModel is one selectable model. IDs must match the provider's own identifier exactly.
+type LLMModel struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+// LLMProvider is one selectable provider. KeyEnv names the environment variable holding
+// the credential; the value is never read into a response.
+type LLMProvider struct {
+	ID      string     `json:"id"`
+	Label   string     `json:"label"`
+	Kind    string     `json:"-"`
+	BaseURL string     `json:"-"`
+	KeyEnv  string     `json:"-"`
+	Models  []LLMModel `json:"models"`
+}
+
+// llmProviders is the allowlist. A provider or model that is not here cannot be selected,
+// which keeps a request from steering inference at an arbitrary endpoint.
+var llmProviders = []LLMProvider{
+	{
+		ID:     "gemini",
+		Label:  "Google AI Studio",
+		Kind:   "gemini",
+		KeyEnv: "GEMINI_API_KEY",
+		Models: []LLMModel{
+			{ID: "gemini-2.5-flash", Label: "Gemini 2.5 Flash"},
+			{ID: "gemini-2.5-pro", Label: "Gemini 2.5 Pro"},
+		},
+	},
+	{
+		ID:      "openai",
+		Label:   "OpenAI",
+		Kind:    "openai",
+		BaseURL: "https://api.openai.com/v1",
+		KeyEnv:  "OPENAI_API_KEY",
+		Models: []LLMModel{
+			{ID: "gpt-4o-mini", Label: "GPT-4o mini"},
+			{ID: "gpt-4o", Label: "GPT-4o"},
+		},
+	},
+	{
+		ID:      "openrouter",
+		Label:   "OpenRouter",
+		Kind:    "openai",
+		BaseURL: "https://openrouter.ai/api/v1",
+		KeyEnv:  "OPENROUTER_API_KEY",
+		Models: []LLMModel{
+			{ID: "google/gemini-2.5-flash", Label: "Gemini 2.5 Flash"},
+			{ID: "anthropic/claude-sonnet-4", Label: "Claude Sonnet 4"},
+			{ID: "meta-llama/llama-3.3-70b-instruct", Label: "Llama 3.3 70B"},
+		},
+	},
+	{
+		ID:      "cloudflare",
+		Label:   "Cloudflare Workers AI",
+		Kind:    "cloudflare",
+		BaseURL: "https://api.cloudflare.com/client/v4/accounts",
+		KeyEnv:  "CLOUDFLARE_API_TOKEN",
+		Models: []LLMModel{
+			{ID: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", Label: "Llama 3.3 70B (fast)"},
+			{ID: "@cf/meta/llama-3.1-8b-instruct-fp8", Label: "Llama 3.1 8B"},
+		},
+	},
+}
+
+func findProvider(id string) *LLMProvider {
+	for i := range llmProviders {
+		if llmProviders[i].ID == id {
+			return &llmProviders[i]
+		}
+	}
+	return nil
+}
+
+func (p *LLMProvider) hasModel(id string) bool {
+	for _, m := range p.Models {
+		if m.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// providerConfigured reports whether the credentials this provider needs are present. It
+// returns a boolean only: a key value must never reach a response.
+func providerConfigured(p *LLMProvider) bool {
+	if os.Getenv(p.KeyEnv) == "" {
+		return false
+	}
+	if p.Kind == "cloudflare" && os.Getenv("CLOUDFLARE_ACCOUNT_ID") == "" {
+		return false
+	}
+	return true
+}
+
+// defaultLLMSelection resolves the operator default. An unknown provider or model in the
+// environment falls back to the first allowlisted choice rather than failing at call time.
+func defaultLLMSelection() (string, string) {
+	providerID := getEnv("LLM_PROVIDER", getEnv("DEFAULT_AI_PROVIDER", "gemini"))
+	provider := findProvider(providerID)
+	if provider == nil {
+		provider = findProvider("gemini")
+	}
+	modelID := getEnv("LLM_MODEL", "")
+	if modelID == "" || !provider.hasModel(modelID) {
+		modelID = provider.Models[0].ID
+	}
+	return provider.ID, modelID
+}
+
+// selectionForSession prefers the session override, then the operator default.
+func selectionForSession(s *InterviewSession) (string, string) {
+	providerID, modelID := defaultLLMSelection()
+	if s == nil {
+		return providerID, modelID
+	}
+	if s.LLMProvider != "" {
+		providerID = s.LLMProvider
+	}
+	if s.LLMModel != "" {
+		modelID = s.LLMModel
+	}
+	// A stale override must not survive an allowlist change.
+	if provider := findProvider(providerID); provider == nil || !provider.hasModel(modelID) {
+		return defaultLLMSelection()
+	}
+	return providerID, modelID
+}
+
+// llmRequest is the shape every feature uses.
+type llmRequest struct {
+	System      string
+	Prompt      string
+	Temperature float64
+	MaxTokens   int
+}
+
+// llmCompleteFn is a variable so tests can stub inference without a network call.
+var llmCompleteFn = llmComplete
+
+func llmComplete(providerID, modelID string, req llmRequest) (string, error) {
+	provider := findProvider(providerID)
+	if provider == nil {
+		return "", fmt.Errorf("unknown provider %q", providerID)
+	}
+	if !provider.hasModel(modelID) {
+		return "", fmt.Errorf("model %q is not allowlisted for provider %s", modelID, provider.ID)
+	}
+	key := os.Getenv(provider.KeyEnv)
+	if key == "" {
+		return "", fmt.Errorf("no API key configured for provider %s (%s)", provider.ID, provider.KeyEnv)
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		return "", fmt.Errorf("empty prompt")
+	}
+
+	switch provider.Kind {
+	case "gemini":
+		return geminiComplete(modelID, key, req)
+	case "openai":
+		return openAICompatComplete(provider.BaseURL, modelID, key, req)
+	case "cloudflare":
+		return cloudflareComplete(provider, modelID, key, req)
+	default:
+		return "", fmt.Errorf("unsupported provider kind %q", provider.Kind)
+	}
+}
+
+// completeForSession is the single call site every feature should use.
+func completeForSession(s *InterviewSession, req llmRequest) (string, error) {
+	providerID, modelID := selectionForSession(s)
+	return llmCompleteFn(providerID, modelID, req)
+}
+
+func geminiComplete(modelID, apiKey string, req llmRequest) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	client, err := genai.NewClient(ctx, option.WithAPIKey(apiKey))
+	if err != nil {
+		return "", fmt.Errorf("gemini client: %w", err)
+	}
+	defer client.Close()
+
+	model := client.GenerativeModel(modelID)
+	if req.System != "" {
+		model.SystemInstruction = &genai.Content{Parts: []genai.Part{genai.Text(req.System)}}
+	}
+	if req.MaxTokens > 0 {
+		model.SetMaxOutputTokens(int32(req.MaxTokens))
+	}
+	resp, err := model.GenerateContent(ctx, genai.Text(req.Prompt))
+	if err != nil {
+		return "", fmt.Errorf("gemini: %w", err)
+	}
+	if len(resp.Candidates) == 0 || resp.Candidates[0].Content == nil {
+		return "", fmt.Errorf("gemini returned no candidates")
+	}
+	var out strings.Builder
+	for _, part := range resp.Candidates[0].Content.Parts {
+		out.WriteString(fmt.Sprintf("%v", part))
+	}
+	return out.String(), nil
+}
+
+func openAICompatComplete(baseURL, modelID, apiKey string, req llmRequest) (string, error) {
+	messages := make([]map[string]string, 0, 2)
+	if req.System != "" {
+		messages = append(messages, map[string]string{"role": "system", "content": req.System})
+	}
+	messages = append(messages, map[string]string{"role": "user", "content": req.Prompt})
+
+	body := map[string]interface{}{
+		"model":    modelID,
+		"messages": messages,
+	}
+	if req.Temperature > 0 {
+		body["temperature"] = req.Temperature
+	}
+	if req.MaxTokens > 0 {
+		body["max_tokens"] = req.MaxTokens
+	}
+
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return "", fmt.Errorf("marshal request: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/chat/completions", bytes.NewReader(raw))
+	if err != nil {
+		return "", fmt.Errorf("build request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+
+	resp, err := (&http.Client{Timeout: 2 * time.Minute}).Do(httpReq)
+	if err != nil {
+		return "", fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("provider returned %d: %s", resp.StatusCode, truncateText(string(payload), 200))
+	}
+
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(payload, &parsed); err != nil {
+		return "", fmt.Errorf("decode response: %w", err)
+	}
+	if len(parsed.Choices) == 0 {
+		return "", fmt.Errorf("provider returned no choices")
+	}
+	return parsed.Choices[0].Message.Content, nil
+}
+
+func cloudflareComplete(provider *LLMProvider, modelID, apiKey string, req llmRequest) (string, error) {
+	accountID := os.Getenv("CLOUDFLARE_ACCOUNT_ID")
+	if accountID == "" {
+		return "", fmt.Errorf("CLOUDFLARE_ACCOUNT_ID is not set")
+	}
+
+	messages := make([]map[string]string, 0, 2)
+	if req.System != "" {
+		messages = append(messages, map[string]string{"role": "system", "content": req.System})
+	}
+	messages = append(messages, map[string]string{"role": "user", "content": req.Prompt})
+
+	raw, err := json.Marshal(map[string]interface{}{"messages": messages})
+	if err != nil {
+		return "", fmt.Errorf("marshal request: %w", err)
+	}
+	url := fmt.Sprintf("%s/%s/ai/run/%s", strings.TrimRight(provider.BaseURL, "/"), accountID, modelID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+	if err != nil {
+		return "", fmt.Errorf("build request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+
+	resp, err := (&http.Client{Timeout: 2 * time.Minute}).Do(httpReq)
+	if err != nil {
+		return "", fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("provider returned %d: %s", resp.StatusCode, truncateText(string(payload), 200))
+	}
+
+	// Workers AI returns result.response for text models. Some models return an
+	// OpenAI-shaped choices array instead, so both are accepted.
+	var parsed struct {
+		Result struct {
+			Response string `json:"response"`
+			Choices  []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(payload, &parsed); err != nil {
+		return "", fmt.Errorf("decode response: %w", err)
+	}
+	if parsed.Result.Response != "" {
+		return parsed.Result.Response, nil
+	}
+	if len(parsed.Result.Choices) > 0 {
+		return parsed.Result.Choices[0].Message.Content, nil
+	}
+	return "", fmt.Errorf("provider returned no text")
+}
+
+// handleLLMConfig exposes the allowlist and the current selection. It reports only whether
+// a provider is configured, never any part of a key.
+func handleLLMConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
+	type providerView struct {
+		ID         string     `json:"id"`
+		Label      string     `json:"label"`
+		Models     []LLMModel `json:"models"`
+		Configured bool       `json:"configured"`
+	}
+	views := make([]providerView, 0, len(llmProviders))
+	for i := range llmProviders {
+		p := &llmProviders[i]
+		views = append(views, providerView{
+			ID: p.ID, Label: p.Label, Models: p.Models, Configured: providerConfigured(p),
+		})
+	}
+	providerID, modelID := defaultLLMSelection()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"providers": views,
+		"default":   map[string]string{"provider": providerID, "model": modelID},
+	})
+}

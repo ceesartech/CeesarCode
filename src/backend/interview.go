@@ -154,14 +154,18 @@ type InterviewRound struct {
 
 // InterviewSession is the durable snapshot the server owns.
 type InterviewSession struct {
-	ID             string            `json:"id"`
-	Track          string            `json:"track"`
-	TrackTitle     string            `json:"trackTitle"`
-	CandidateLabel string            `json:"candidateLabel,omitempty"`
-	CreatedAt      string            `json:"createdAt"`
-	Status         string            `json:"status"`
-	PublishedAt    string            `json:"publishedAt,omitempty"`
-	Rounds         []*InterviewRound `json:"rounds"`
+	ID             string `json:"id"`
+	Track          string `json:"track"`
+	TrackTitle     string `json:"trackTitle"`
+	CandidateLabel string `json:"candidateLabel,omitempty"`
+	CreatedAt      string `json:"createdAt"`
+	Status         string `json:"status"`
+	PublishedAt    string `json:"publishedAt,omitempty"`
+	// LLMProvider and LLMModel override the operator default for this session only. They
+	// must name an allowlisted pair; anything else falls back to the default.
+	LLMProvider string            `json:"llmProvider,omitempty"`
+	LLMModel    string            `json:"llmModel,omitempty"`
+	Rounds      []*InterviewRound `json:"rounds"`
 	// AssistantTurns is the server-owned transcript. The client never supplies history.
 	AssistantTurns []AssistantTurn `json:"assistantTurns,omitempty"`
 	// AssistantDecisions records what the candidate did with each suggestion.
@@ -576,6 +580,10 @@ func handleInterviewRoutes(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 2 && parts[1] == "ratings" && r.Method == http.MethodPost {
 		handleInterviewRating(w, r, id)
+		return
+	}
+	if len(parts) == 2 && parts[1] == "llm" && r.Method == http.MethodPost {
+		handleSessionLLM(w, r, id)
 		return
 	}
 	// Round commands: rounds/{rid}/{action}
@@ -1355,6 +1363,52 @@ func handleInterviewRating(w http.ResponseWriter, r *http.Request, id string) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"session": s})
 }
 
+// handleSessionLLM sets the provider and model for one session. Both must be allowlisted,
+// so a request can never point inference at an arbitrary model or endpoint.
+func handleSessionLLM(w http.ResponseWriter, r *http.Request, id string) {
+	interviewMu.Lock()
+	defer interviewMu.Unlock()
+
+	s, err := loadSession(id)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "session not found")
+		return
+	}
+
+	var req struct {
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad request: "+err.Error())
+		return
+	}
+
+	provider := findProvider(req.Provider)
+	if provider == nil {
+		writeJSONError(w, http.StatusBadRequest, "unknown provider: "+req.Provider)
+		return
+	}
+	if !provider.hasModel(req.Model) {
+		writeJSONError(w, http.StatusBadRequest, "model is not allowlisted for provider "+provider.ID)
+		return
+	}
+
+	s.LLMProvider = provider.ID
+	s.LLMModel = req.Model
+	if err := saveSession(s); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	appendEvent(id, "LLMSelected", map[string]interface{}{"provider": provider.ID, "model": req.Model})
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"session":    s,
+		"provider":   provider.ID,
+		"model":      req.Model,
+		"configured": providerConfigured(provider),
+	})
+}
+
 func handleInterviewReport(w http.ResponseWriter, r *http.Request, id string) {
 	interviewMu.Lock()
 	defer interviewMu.Unlock()
@@ -1406,32 +1460,12 @@ func handleInterviewPublish(w http.ResponseWriter, r *http.Request, id string) {
 
 // buildReport applies the published scoring model. A round is 50% outcome, 30% reasoning
 // and 20% verification. Missing evidence stays pending, never zero.
-// assistantComplete is the one provider entry point. It is a variable so tests can
-// substitute a stub, and so an outage is handled as recorded data rather than as a
-// candidate failure.
+// assistantComplete is kept as the single-string entry point for the candidate assistant
+// and the rating reviewer. It now delegates to the shared provider layer, so the provider
+// and model are whatever the operator configured or the session selected.
 var assistantComplete = func(prompt string) (string, error) {
-	provider := config.DefaultAIProvider
-	var apiKey string
-	switch provider {
-	case "openai":
-		apiKey = os.Getenv("OPENAI_API_KEY")
-	case "anthropic":
-		apiKey = os.Getenv("ANTHROPIC_API_KEY")
-	default:
-		provider = "gemini"
-		apiKey = os.Getenv("GEMINI_API_KEY")
-	}
-	if apiKey == "" {
-		return "", fmt.Errorf("no API key configured for provider %s", provider)
-	}
-	switch provider {
-	case "gemini":
-		return callGeminiChat(prompt, apiKey)
-	case "openai":
-		return callOpenAIChat(prompt, apiKey)
-	default:
-		return "", fmt.Errorf("provider %s is not wired for interview assistance", provider)
-	}
+	providerID, modelID := defaultLLMSelection()
+	return llmCompleteFn(providerID, modelID, llmRequest{Prompt: prompt})
 }
 
 // assistantGate decides whether assistance is available right now. Only the round's
@@ -1752,13 +1786,18 @@ func handleRoundAIRating(w http.ResponseWriter, r *http.Request, id, rid string)
 		return
 	}
 
+	// Use the session's provider and model, not the global default, so one session has one
+	// consistent model across the assistant and the review.
+	raw, providerErr := completeForSession(s, llmRequest{
+		System: "You are a strict, evidence-bound technical interviewer. Rate only what the artifact shows.",
+		Prompt: buildRatingPrompt(round),
+	})
 	draft := &InterviewAIDraft{
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
-		Model:       config.DefaultAIProvider,
 		Status:      "draft",
 	}
-
-	raw, providerErr := assistantComplete(buildRatingPrompt(round))
+	providerID, modelID := selectionForSession(s)
+	draft.Model = providerID + "/" + modelID
 	if providerErr != nil {
 		draft.Status = "error"
 		draft.Error = providerErr.Error()
