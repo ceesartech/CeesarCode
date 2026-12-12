@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
+import '../monacoSetup'
 import Editor from '@monaco-editor/react'
 import katex from 'katex'
 import 'katex/dist/katex.min.css'

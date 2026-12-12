@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useRef, lazy, Suspense, useLayoutEffect, useMemo, useCallback } from 'react'
+import './monacoSetup'
 import '@excalidraw/excalidraw/index.css'
 import Editor from '@monaco-editor/react'
 import { Terminal } from '@xterm/xterm'
@@ -4683,13 +4684,14 @@ function AppContent() {
       fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
     }}>
       <header style={{
-        height: '56px',
+        height: '64px',
         backgroundColor: theme.background,
         borderBottom: `1px solid ${theme.border}`,
         padding: '0 24px',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'space-between',
+        gap: '16px',
         position: 'sticky',
         top: 0,
         zIndex: 1000,
@@ -4698,7 +4700,8 @@ function AppContent() {
         <div style={{
           display: 'flex',
           alignItems: 'center',
-          gap: '16px'
+          gap: '16px',
+          flexShrink: 0
         }}>
           <CeesarCodeLogo theme={theme} onClick={goToHomepage} />
           <button
@@ -4708,10 +4711,11 @@ function AppContent() {
               color: '#FFFFFF',
               border: 'none',
               borderRadius: '8px',
-              padding: '10px 20px',
-              fontSize: '14px',
+              padding: '8px 16px',
+              fontSize: '13px',
               cursor: 'pointer',
               fontWeight: '500',
+              whiteSpace: 'nowrap',
               transition: 'all 0.2s ease',
               boxShadow: '0 2px 4px 0 rgba(37, 99, 235, 0.2)',
               display: 'flex',
@@ -4739,10 +4743,11 @@ function AppContent() {
               color: theme.text,
               border: `1px solid ${theme.border}`,
               borderRadius: '8px',
-              padding: '10px 20px',
-              fontSize: '14px',
+              padding: '8px 16px',
+              fontSize: '13px',
               cursor: 'pointer',
-              fontWeight: '500'
+              fontWeight: '500',
+              whiteSpace: 'nowrap'
             }}
           >
             Interview Mode
@@ -4754,10 +4759,11 @@ function AppContent() {
               color: '#FFFFFF',
               border: 'none',
               borderRadius: '8px',
-              padding: '10px 20px',
-              fontSize: '14px',
+              padding: '8px 16px',
+              fontSize: '13px',
               cursor: 'pointer',
               fontWeight: '500',
+              whiteSpace: 'nowrap',
               transition: 'all 0.2s ease',
               boxShadow: '0 2px 4px 0 rgba(139, 92, 246, 0.3)',
               display: 'flex',
@@ -4778,15 +4784,16 @@ function AppContent() {
           </button>
   </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-          <span style={{ fontSize: '12px', color: theme.textSecondary }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexShrink: 0 }}>
+          <span style={{ fontSize: '12px', color: theme.textSecondary, whiteSpace: 'nowrap', display: 'flex', alignItems: 'center' }}>
             <span style={{ 
               display: 'inline-block',
               width: '8px',
               height: '8px',
               borderRadius: '50%',
               backgroundColor: isBackendConnected ? theme.success : theme.error,
-              marginRight: '6px'
+              marginRight: '6px',
+              flexShrink: 0
             }} />
             {isBackendConnected ? 'Connected' : 'Disconnected'}
           </span>
@@ -4853,7 +4860,7 @@ function AppContent() {
               color: isAgentPanelOpen ? '#fff' : theme.text,
               cursor: 'pointer',
               fontSize: '12px',
-              marginRight: '8px',
+              whiteSpace: 'nowrap',
               display: 'flex',
               alignItems: 'center',
               gap: '6px'
@@ -4881,6 +4888,7 @@ function AppContent() {
               color: theme.text,
               cursor: 'pointer',
               fontSize: '13px',
+              whiteSpace: 'nowrap',
               display: 'flex',
               alignItems: 'center',
               gap: '6px',
