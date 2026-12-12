@@ -1,6 +1,9 @@
 # CeesarCode interview format
 
-Status: proposal. This document is a design, not a description of shipped behavior.
+Status: partially implemented. Slices 1 and 2 are built (timed sessions, four tracks,
+private fixtures, redacted judging, resource profiles, numeric evaluator, trusted checker
+protocol, read-only datasets, ML sandbox image). Slices 3 and 4 are design only. This
+document remains the design of record; `docs/BACKEND_API.md` describes what actually ships.
 
 **Key decisions:**
 

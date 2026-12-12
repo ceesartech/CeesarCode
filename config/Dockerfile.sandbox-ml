@@ -1,0 +1,41 @@
+# CeesarCode ML sandbox image: the base sandbox plus the scientific Python stack.
+#
+# Interview rounds with sandboxProfile "modeling" select this image. It is built on top of
+# the base image so the language toolchains are not duplicated, and it is only ever used
+# through the same hardened `docker run` flags the executor always applies.
+#
+# Build order matters: the base image must exist first, which `make sandbox-ml` handles.
+ARG BASE_IMAGE=ceesarcode/sandbox:latest
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV LANG=C.UTF-8
+
+# Fail a piped RUN if any stage fails, so a broken download cannot silently produce a
+# half-populated image.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Matplotlib must never try to reach a display inside a network-isolated container.
+ENV MPLBACKEND=Agg
+
+# Pinned versions so a graded round is reproducible. numpy and pandas already come from
+# the base image as distro packages.
+RUN python3 -m pip install --no-cache-dir \
+        "scipy==1.13.1" \
+        "scikit-learn==1.5.2" \
+        "statsmodels==0.14.4" \
+        "pyarrow==17.0.0" \
+        "matplotlib==3.9.2"
+
+# CPU-only torch, from the CPU wheel index so the multi-gigabyte CUDA build is never
+# pulled in. Graded rounds do not get a GPU.
+RUN python3 -m pip install --no-cache-dir \
+        --index-url https://download.pytorch.org/whl/cpu \
+        "torch==2.4.1"
+
+# Fail the build if the stack is not importable, instead of discovering it at grading time.
+RUN python3 -c "import numpy, pandas, scipy, sklearn, statsmodels, pyarrow, matplotlib, torch; print('ml stack ok')"
+
+WORKDIR /runtime
+
+CMD ["/usr/local/bin/verify"]

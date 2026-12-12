@@ -49,10 +49,50 @@ host, which is why the recommended deployment is a dedicated machine, not a shar
 | Path escape | `submission_dir` must resolve inside the runtime volume | `validate_under_runtime` |
 | Answer leakage | expected `.out` files never enter the sandbox | `stage_inputs` |
 | Concurrent limits | one container per test case, sequential | `judge_mode` |
+| Cross-submission reads | the mount is scoped to this job via `volume-subpath` | `SandboxSpec` |
+| Deterministic numerics | `OMP`/`OPENBLAS`/`MKL`/`NUMEXPR` pinned to 1, `PYTHONHASHSEED=0` | `docker_argv` |
+| Dataset tampering | the staged dataset is mounted `readonly` at `/data` | `docker_argv` |
 
 The timeout is enforced by killing the **container**, not just the Docker client, so a
 submission cannot outlive its budget. `EXECUTION_TIMEOUT_SECONDS` and `MAX_MEMORY_MB`
 are read by the backend and passed in the job.
+
+## Resource profiles
+
+Limits are selected by a server-owned profile name, never by request input. An unknown
+name falls back to `standard` rather than failing open to an unbounded container.
+
+| Profile | Timeout | Memory | CPUs | PIDs | Image |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `standard` | `EXECUTION_TIMEOUT_SECONDS` (10) | `MAX_MEMORY_MB` (256) | 1 | 128 | `ceesarcode/sandbox:latest` |
+| `modeling` | 60s | 2048 MB | 2 | 256 | `ceesarcode/sandbox-ml:latest` |
+| `benchmark` | 15s | 512 MB | 1 | 128 | `ceesarcode/sandbox:latest` |
+
+Interview round templates select a profile with `sandboxProfile`. `make sandbox-ml`
+builds the ML image, which layers the pinned scientific Python stack on the base image.
+
+## Evaluators
+
+How a submission is compared to expected output is chosen by the `evaluator` field:
+
+| Evaluator | Behaviour |
+| --- | --- |
+| `exact` | Trimmed string equality. |
+| `numeric` | Every token must parse as a float and match within `1e-4` relative or absolute. A different token count is a failure. |
+| `metric` | Runs the problem's trusted checker after the submission exits and reads its JSON verdict. |
+| `benchmark` | Same checker protocol, used for latency and memory bands. |
+
+The checker lives at `<bundle>/checker/checker.py` and is invoked as
+`checker.py --expected <path> --actual <path>`, printing
+`{"ok": bool, "score": float, "message": str, "flags": [str]}`. It runs in its own
+short-lived container because it reads the private expected output.
+
+## Datasets
+
+A modeling round may set `datasetDir`. The executor copies that tree into the job
+directory and mounts it at `/data` with `readonly`, so the candidate cannot edit the
+source copy and the mount needs no host path. Because the copy is per job, a tampered
+copy has no effect on grading: the private holdout is staged fresh for each judge run.
 
 ## Answer leakage
 
@@ -76,12 +116,14 @@ accepts both.
 
 ```bash
 make verify-sandbox     # every language toolchain present in the sandbox image
+make verify-ml          # the scientific Python stack in the ML image
 make test               # executor and backend unit tests
 ```
 
 Unit tests cover the argv construction (so a flag cannot silently disappear), path
-escape rejection, output truncation, container-name sanitization, and the SQL fixture
-layout. They do not start a container, so they pass without a Docker daemon.
+escape rejection, output truncation, container-name sanitization, the SQL fixture
+layout, numeric tolerance, job-scoped mounts, the read-only dataset mount, and BLAS
+thread pinning. They do not start a container, so they pass without a Docker daemon.
 
 An end-to-end check requires a running Docker daemon:
 
@@ -99,3 +141,7 @@ curl -s localhost:8080/api/run -d '{"language":"python","files":{"Main.py":"whil
   influence which image or flags are used; the image and flags are fixed in code.
 - Language toolchains share one image, so the image is large (multi-GB). This is the
   deliberate trade for a single clone-and-run build.
+- `CQ_SANDBOX_SCOPE=volume` restores the older whole-volume mount for Docker versions
+  without `volume-subpath`. It also restores cross-submission reads, so leave it unset.
+- The ML image is optional and adds several GB. Only rounds with `sandboxProfile:
+  "modeling"` need it; building it is not required to run practice mode.

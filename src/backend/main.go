@@ -185,6 +185,49 @@ type ExecJob struct {
 	CPUs           int    `json:"cpus,omitempty"`
 	PidsLimit      int    `json:"pids_limit,omitempty"`
 	Image          string `json:"image,omitempty"`
+	Evaluator      string `json:"evaluator,omitempty"`
+	DatasetDir     string `json:"dataset_dir,omitempty"`
+}
+
+// SandboxProfile is a server-owned resource envelope. A round selects one by name, so the
+// limits can never come from a request or from submission content.
+type SandboxProfile struct {
+	TimeoutSeconds int
+	MemoryMB       int
+	CPUs           int
+	PidsLimit      int
+	Image          string
+}
+
+// profileFor maps a profile name to concrete limits. Unknown names fall back to standard
+// rather than failing open to an unbounded container.
+func profileFor(name string) SandboxProfile {
+	standard := SandboxProfile{
+		TimeoutSeconds: config.ExecutionTimeoutSeconds,
+		MemoryMB:       config.MaxMemoryMB,
+		CPUs:           1,
+		PidsLimit:      128,
+	}
+	switch name {
+	case "modeling":
+		// Training and simulation need more headroom than a short coding task.
+		return SandboxProfile{
+			TimeoutSeconds: 60,
+			MemoryMB:       2048,
+			CPUs:           2,
+			PidsLimit:      256,
+			Image:          getEnv("CQ_SANDBOX_ML_IMAGE", "ceesarcode/sandbox-ml:latest"),
+		}
+	case "benchmark":
+		return SandboxProfile{
+			TimeoutSeconds: 15,
+			MemoryMB:       512,
+			CPUs:           1,
+			PidsLimit:      128,
+		}
+	default:
+		return standard
+	}
 }
 
 // safeJoin joins base with untrusted segments and refuses any result that escapes base.

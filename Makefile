@@ -10,10 +10,11 @@
 SHELL := /bin/bash
 COMPOSE := docker compose
 SANDBOX_IMAGE := ceesarcode/sandbox:latest
+SANDBOX_ML_IMAGE := ceesarcode/sandbox-ml:latest
 
 .DEFAULT_GOAL := help
 
-.PHONY: help start run stop logs ps sandbox verify-sandbox test test-backend test-executor verify fmt clean
+.PHONY: help start run stop logs ps sandbox sandbox-ml verify-sandbox verify-ml test test-backend test-executor verify fmt clean
 
 help:
 	@echo "CeesarCode:"
@@ -22,7 +23,9 @@ help:
 	@echo "  make logs           follow application logs"
 	@echo "  make ps             show stack status"
 	@echo "  make sandbox        build only the sandbox image"
+	@echo "  make sandbox-ml     build the ML sandbox image (needs make sandbox first)"
 	@echo "  make verify-sandbox check every language toolchain in the sandbox image"
+	@echo "  make verify-ml      check the scientific Python stack in the ML image"
 	@echo "  make test           run the backend and executor test suites"
 	@echo "  make verify         format check + lint + build + tests (the one gate)"
 	@echo "  make fmt            format Go and Rust sources"
@@ -51,8 +54,18 @@ ps:
 sandbox:
 	docker build -f config/Dockerfile.sandbox -t $(SANDBOX_IMAGE) .
 
+# The ML image layers the scientific stack on top of the base image, so the base must
+# exist first. It is only used by interview rounds with sandboxProfile "modeling".
+sandbox-ml: sandbox
+	docker build -f config/Dockerfile.sandbox-ml \
+		--build-arg BASE_IMAGE=$(SANDBOX_IMAGE) \
+		-t $(SANDBOX_ML_IMAGE) .
+
 verify-sandbox:
 	docker run --rm $(SANDBOX_IMAGE) verify
+
+verify-ml:
+	docker run --rm $(SANDBOX_ML_IMAGE) python3 -c "import numpy, pandas, scipy, sklearn, statsmodels, pyarrow, matplotlib, torch; print('ml stack ok')"
 
 test: test-backend test-executor
 

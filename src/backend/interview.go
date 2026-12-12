@@ -48,6 +48,8 @@ type InterviewTemplate struct {
 	Statement       string   `json:"statement"`
 	PrivateFixture  string   `json:"privateFixture,omitempty"`
 	Evaluator       string   `json:"evaluator"`
+	SandboxProfile  string   `json:"sandboxProfile,omitempty"`
+	DatasetDir      string   `json:"datasetDir,omitempty"`
 	Rubric          []string `json:"rubric,omitempty"`
 }
 
@@ -96,6 +98,8 @@ type InterviewRound struct {
 	ProblemID        string            `json:"problemId,omitempty"`
 	PrivateFixture   string            `json:"privateFixture,omitempty"`
 	Evaluator        string            `json:"evaluator"`
+	SandboxProfile   string            `json:"sandboxProfile,omitempty"`
+	DatasetDir       string            `json:"datasetDir,omitempty"`
 	Status           string            `json:"status"`
 	StartedAt        string            `json:"startedAt,omitempty"`
 	Deadline         string            `json:"deadline,omitempty"`
@@ -456,6 +460,8 @@ func handleInterviewsRoot(w http.ResponseWriter, r *http.Request) {
 			ProblemID:       tmpl.ProblemID,
 			PrivateFixture:  tmpl.PrivateFixture,
 			Evaluator:       tmpl.Evaluator,
+			SandboxProfile:  tmpl.SandboxProfile,
+			DatasetDir:      tmpl.DatasetDir,
 			Status:          roundPending,
 			Draft:           InterviewDraft{Language: tmpl.Language, Files: map[string]string{}, Notes: ""},
 		})
@@ -806,6 +812,7 @@ func writeSubmissionFiles(dir string, files map[string]string) error {
 }
 
 func runInSandbox(round *InterviewRound, files map[string]string, bundle string) (*sandboxRunResult, error) {
+	prof := profileFor(round.SandboxProfile)
 	subID := uuid.NewString()
 	sdir, err := safeJoin(runtimeDir(), subID)
 	if err != nil {
@@ -824,8 +831,11 @@ func runInSandbox(round *InterviewRound, files map[string]string, bundle string)
 		SubmissionDir:  abs(sdir),
 		Language:       round.Draft.Language,
 		Mode:           "run",
-		TimeoutSeconds: config.ExecutionTimeoutSeconds,
-		MemoryMB:       config.MaxMemoryMB,
+		TimeoutSeconds: prof.TimeoutSeconds,
+		MemoryMB:       prof.MemoryMB,
+		CPUs:           prof.CPUs,
+		PidsLimit:      prof.PidsLimit,
+		Image:          prof.Image,
 	}
 	if bundle != "" {
 		job.ProblemBundle = bundle
@@ -980,6 +990,20 @@ func judgeFrozen(round *InterviewRound) (*InterviewVerdict, error) {
 		return nil, fmt.Errorf("private fixture missing: %w", statErr)
 	}
 
+	prof := profileFor(round.SandboxProfile)
+	evaluator := round.Evaluator
+	if evaluator == "" || evaluator == "none" {
+		evaluator = "exact"
+	}
+	datasetDir := ""
+	if round.DatasetDir != "" {
+		d, joinErr := safeJoin(bundle, round.DatasetDir)
+		if joinErr != nil {
+			return nil, joinErr
+		}
+		datasetDir = abs(d)
+	}
+
 	subID := uuid.NewString()
 	sdir, err := safeJoin(runtimeDir(), subID)
 	if err != nil {
@@ -999,8 +1023,13 @@ func judgeFrozen(round *InterviewRound) (*InterviewVerdict, error) {
 		SubmissionDir:  abs(sdir),
 		Language:       round.Draft.Language,
 		Mode:           "judge",
-		TimeoutSeconds: config.ExecutionTimeoutSeconds,
-		MemoryMB:       config.MaxMemoryMB,
+		TimeoutSeconds: prof.TimeoutSeconds,
+		MemoryMB:       prof.MemoryMB,
+		CPUs:           prof.CPUs,
+		PidsLimit:      prof.PidsLimit,
+		Image:          prof.Image,
+		Evaluator:      evaluator,
+		DatasetDir:     datasetDir,
 	})
 	if err != nil {
 		return nil, err

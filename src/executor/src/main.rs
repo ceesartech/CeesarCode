@@ -60,6 +60,12 @@ struct Job {
     /// derives an image from submission content.
     #[serde(default)]
     image: String,
+    /// exact | numeric | metric | benchmark. Selects how output is compared.
+    #[serde(default)]
+    evaluator: String,
+    /// Optional dataset directory to stage read-only at /data for modeling rounds.
+    #[serde(default)]
+    dataset_dir: String,
 }
 
 fn default_mode() -> String {
@@ -195,6 +201,7 @@ fn validate_under_runtime(path: &str, runtime_dir: &str) -> Result<PathBuf> {
 }
 
 /// Everything one `docker run` needs, resolved once per job so the argv builder stays pure.
+#[derive(Clone)]
 struct SandboxSpec {
     docker: String,
     image: String,
@@ -208,6 +215,8 @@ struct SandboxSpec {
     memory_mb: u64,
     cpus: u32,
     pids: u32,
+    /// Mount the staged dataset read-only at /data.
+    dataset: bool,
 }
 
 impl SandboxSpec {
@@ -244,6 +253,7 @@ impl SandboxSpec {
             } else {
                 job.pids_limit
             },
+            dataset: !job.dataset_dir.is_empty(),
         }
     }
 }
@@ -302,6 +312,17 @@ fn docker_argv(sandbox: &SandboxSpec, container_name: &str, cmd: &str) -> Vec<St
 
     argv.push("-w".into());
     argv.push(sandbox.workdir.clone());
+
+    // A modeling round gets its dataset read-only. It is staged inside the job directory
+    // on the volume, so no host path is needed and the source copy cannot be edited.
+    if sandbox.dataset && !sandbox.subpath.is_empty() {
+        argv.push("--mount".into());
+        argv.push(format!(
+            "type=volume,source={},target=/data,volume-subpath={}/dataset,readonly",
+            sandbox.volume, sandbox.subpath
+        ));
+    }
+
     argv.push(sandbox.image.clone());
     argv.push("sh".into());
     argv.push("-c".into());
@@ -441,6 +462,100 @@ fn stage_inputs(problem_public: &Path, submission_dir: &Path) -> Result<Vec<Path
 fn compare(expected: &str, actual: &str) -> bool {
     // Trailing whitespace is not part of the answer; interior whitespace is.
     expected.trim() == actual.trim()
+}
+
+/// Parse every whitespace-separated token as a float. Returns None if any token is not a
+/// number, so a malformed answer cannot silently match a shorter expected list.
+fn parse_floats(s: &str) -> Option<Vec<f64>> {
+    let mut out = Vec::new();
+    for token in s.split_whitespace() {
+        out.push(token.parse::<f64>().ok()?);
+    }
+    Some(out)
+}
+
+/// Numeric comparison with a relative and absolute tolerance. An exact string match would
+/// reject a correct ML or Quant answer over float formatting alone.
+fn compare_numeric(expected: &str, actual: &str) -> bool {
+    let (exp, act) = match (parse_floats(expected), parse_floats(actual)) {
+        (Some(e), Some(a)) => (e, a),
+        _ => return false,
+    };
+    if exp.is_empty() || exp.len() != act.len() {
+        return false;
+    }
+    const ABS: f64 = 1e-4;
+    const REL: f64 = 1e-4;
+    exp.iter()
+        .zip(act.iter())
+        .all(|(e, a)| (e - a).abs() <= ABS.max(REL * e.abs()))
+}
+
+/// Copy a dataset tree into the job directory so it can be mounted read-only at /data.
+fn stage_dataset(src: &str, submission_dir: &Path) -> Result<()> {
+    let src_path = Path::new(src);
+    if !src_path.is_dir() {
+        bail!("dataset_dir {src} is not a directory");
+    }
+    copy_tree(src_path, &submission_dir.join("dataset"))
+}
+
+fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if from.is_dir() {
+            copy_tree(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Result of a trusted checker script.
+#[derive(Deserialize, Default)]
+#[allow(dead_code)]
+struct CheckerReport {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    score: f64,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    flags: Vec<String>,
+}
+
+/// Run the problem's trusted checker after the candidate container has exited. The checker
+/// sees the private expected output, so it runs in its own short-lived container rather
+/// than alongside the submission.
+fn run_checker(
+    sandbox: &SandboxSpec,
+    submission_dir: &Path,
+    expected: &str,
+    actual: &str,
+    timeout: Duration,
+) -> Result<CheckerReport> {
+    std::fs::write(submission_dir.join("expected.out"), expected)?;
+    std::fs::write(submission_dir.join("actual.out"), actual)?;
+
+    let mut checker_sandbox = sandbox.clone();
+    checker_sandbox.workdir = "/runtime".to_string();
+    checker_sandbox.dataset = false;
+
+    let name = container_name_for("checker", 0);
+    let cmd = "python3 /runtime/checker/checker.py --expected /runtime/expected.out --actual /runtime/actual.out";
+    let argv = docker_argv(&checker_sandbox, &name, cmd);
+    let out = run_container(argv, "", timeout, &name)?;
+    if out.timed_out {
+        bail!("checker timed out");
+    }
+    let trimmed = out.stdout.trim();
+    let head: String = trimmed.chars().take(200).collect();
+    serde_json::from_str(trimmed).with_context(|| format!("checker did not return JSON: {head}"))
 }
 
 fn container_name_for(submission_id: &str, index: usize) -> String {
@@ -597,6 +712,30 @@ fn judge_mode(
     stage_problem_data(&job.problem_bundle, submission_dir)?;
     let inputs = stage_inputs(&public, submission_dir)?;
 
+    let evaluator = if job.evaluator.is_empty() {
+        "exact".to_string()
+    } else {
+        job.evaluator.clone()
+    };
+
+    if !job.dataset_dir.is_empty() {
+        stage_dataset(&job.dataset_dir, submission_dir)?;
+    }
+
+    // A metric or benchmark round is graded by the problem's trusted checker, which is
+    // staged next to the submission so the checker container can read it.
+    if evaluator == "metric" || evaluator == "benchmark" {
+        let checker_src = Path::new(&job.problem_bundle)
+            .join("checker")
+            .join("checker.py");
+        if !checker_src.exists() {
+            return Ok(error_result("Checker script not found"));
+        }
+        let dest = submission_dir.join("checker");
+        std::fs::create_dir_all(&dest)?;
+        std::fs::copy(&checker_src, dest.join("checker.py"))?;
+    }
+
     // Non-SQL tests are driven by .in files. SQL tests have no stdin, so they are driven by
     // the expected .out files and the database staged above.
     let mut cases: Vec<(String, Option<PathBuf>, PathBuf)> = Vec::new();
@@ -674,7 +813,18 @@ fn judge_mode(
             verdict = "Rejected";
             continue;
         }
-        if compare(&expected, &out.stdout) {
+        let passed = match evaluator.as_str() {
+            "numeric" => compare_numeric(&expected, &out.stdout),
+            "metric" | "benchmark" => {
+                match run_checker(sandbox, submission_dir, &expected, &out.stdout, timeout) {
+                    Ok(report) => report.ok,
+                    Err(_) => false,
+                }
+            }
+            _ => compare(&expected, &out.stdout),
+        };
+
+        if passed {
             results.push(TestResult {
                 name: name.clone(),
                 status: "AC".into(),
@@ -682,15 +832,20 @@ fn judge_mode(
                 message: "Test passed successfully".into(),
             });
         } else {
-            results.push(TestResult {
-                name: name.clone(),
-                status: "WA".into(),
-                time_ms: out.elapsed_ms,
-                message: format!(
+            let message = match evaluator.as_str() {
+                "numeric" => "Answer outside numeric tolerance".to_string(),
+                "metric" | "benchmark" => "Metric requirement not met".to_string(),
+                _ => format!(
                     "Expected: '{}', Got: '{}'",
                     expected.trim(),
                     out.stdout.trim()
                 ),
+            };
+            results.push(TestResult {
+                name: name.clone(),
+                status: "WA".into(),
+                time_ms: out.elapsed_ms,
+                message,
             });
             verdict = "Rejected";
         }
@@ -809,6 +964,7 @@ mod tests {
             memory_mb: 256,
             cpus: 1,
             pids: 128,
+            dataset: false,
         }
     }
 
@@ -865,6 +1021,34 @@ mod tests {
         ] {
             assert!(joined.contains(key), "missing {key}: {joined}");
         }
+    }
+
+    #[test]
+    fn numeric_compare_respects_tolerance() {
+        // A correct ML answer must not fail over float formatting.
+        assert!(compare_numeric("0.5\n", "0.50001"));
+        assert!(compare_numeric("1 2 3", "1.00001 2 3"));
+        assert!(!compare_numeric("0.5", "0.6"));
+        // Shape changes are failures, not tolerance questions.
+        assert!(!compare_numeric("1 2 3", "1 2"));
+        assert!(!compare_numeric("1 2", "1 2 3"));
+        // A non-numeric answer never matches.
+        assert!(!compare_numeric("1 2", "one two"));
+    }
+
+    #[test]
+    fn dataset_mounts_read_only() {
+        let mut sandbox = test_sandbox("job", "abc");
+        sandbox.dataset = true;
+        let joined = docker_argv(&sandbox, "cq-abc-0", "python3 Main.py").join(" ");
+        assert!(
+            joined.contains("target=/data,volume-subpath=abc/dataset,readonly"),
+            "dataset must be read-only at /data: {joined}"
+        );
+
+        let plain = test_sandbox("job", "abc");
+        let plain_joined = docker_argv(&plain, "cq-abc-0", "python3 Main.py").join(" ");
+        assert!(!plain_joined.contains("target=/data"));
     }
 
     #[test]
