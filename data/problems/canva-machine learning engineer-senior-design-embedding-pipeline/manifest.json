@@ -11,5 +11,6 @@
     "cpp": "class Solution {\npublic:\n    void designEmbeddingPipeline() {\n        // Your code here: Provide a high-level design document in comments.\n        // Consider outlining:\n        // 1. Template Representation\n        // 2. Embedding Model Selection\n        // 3. Data Preprocessing Steps\n        // 4. Scalability Strategy (e.g., using Spark)\n        // 5. Embedding Storage and Retrieval (e.g., FAISS, vector database)\n        // 6. Evaluation Metrics and Experiment Design\n    }\n};",
     "java": "class Solution {\n    public void designEmbeddingPipeline() {\n        // Your code here: Provide a high-level design document in comments.\n        // Consider outlining:\n        // 1. Template Representation\n        // 2. Embedding Model Selection\n        // 3. Data Preprocessing Steps\n        // 4. Scalability Strategy (e.g., using Spark)\n        // 5. Embedding Storage and Retrieval (e.g., FAISS, vector database)\n        // 6. Evaluation Metrics and Experiment Design\n    }\n}",
     "python": "def design_embedding_pipeline():\n    # Your code here: Provide a high-level design document in comments.\n    # Consider outlining:\n    # 1. Template Representation\n    # 2. Embedding Model Selection\n    # 3. Data Preprocessing Steps\n    # 4. Scalability Strategy (e.g., using Spark)\n    # 5. Embedding Storage and Retrieval (e.g., FAISS, vector database)\n    # 6. Evaluation Metrics and Experiment Design\n    pass"
-  }
+  },
+  "Type": "system_design"
 }

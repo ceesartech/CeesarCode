@@ -1,8 +1,9 @@
-# CeesarCode, single-command local stack.
+# CeesarCode base stack for local practice and manual deployments.
 #
-#   make start      build the sandbox image, then start this stack
-#   make stop       stop it
-#   make logs       follow logs
+#   make start           start with the local HTTPS overlay
+#   make start-practice  start this base configuration without the overlay
+#   make stop            stop either mode
+#   make logs            follow logs
 #
 # The port is published to 127.0.0.1 only, so a clone-and-run instance is never
 # reachable from the network. Override with CQ_PUBLISH if you deliberately want more.
@@ -45,6 +46,7 @@ services:
       MAX_MEMORY_MB: "${MAX_MEMORY_MB:-256}"
       # LLM provider selection and credentials, read from the host environment. Unset keys
       # pass through as empty and the provider simply reports itself unconfigured.
+      CQ_DISABLE_TEMPORARY_LLM_KEYS: "${CQ_DISABLE_TEMPORARY_LLM_KEYS:-}"
       LLM_PROVIDER: "${LLM_PROVIDER:-}"
       LLM_MODEL: "${LLM_MODEL:-}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
@@ -52,6 +54,7 @@ services:
       OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
       CLOUDFLARE_API_TOKEN: "${CLOUDFLARE_API_TOKEN:-}"
       CLOUDFLARE_ACCOUNT_ID: "${CLOUDFLARE_ACCOUNT_ID:-}"
+      TAVILY_API_KEY: "${TAVILY_API_KEY:-}"
     volumes:
       # Problems and uploads persist on the host.
       - ./data:/app/data

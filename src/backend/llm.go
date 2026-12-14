@@ -174,6 +174,9 @@ type llmRequest struct {
 	// Candidate marks a call made for the candidate's assistant. Those may use only part of
 	// the per-minute budget, so a busy candidate cannot starve interviewer reviews.
 	Candidate bool
+	// apiKey and ctx are unexported so they are never serialized and only travel in-process.
+	apiKey string
+	ctx    context.Context
 }
 
 // Untrusted content markers. Candidate-written text is placed between them so the model
@@ -214,6 +217,17 @@ func llmCallsPerMinute() int {
 // errLLMBudget means the rolling minute is full. Callers can tell it apart from a provider
 // failure and answer 429 instead of recording an outage.
 var errLLMBudget = errors.New("LLM rate limit reached; try again in a minute")
+
+// llmHTTPStatusError preserves upstream HTTP status codes (such as 429 or 401) across
+// error scrubbing without echoing the provider response body.
+type llmHTTPStatusError struct {
+	statusCode int
+	msg        string
+}
+
+func (e *llmHTTPStatusError) Error() string {
+	return e.msg
+}
 
 // candidateBudget is the share of the per-minute budget the candidate's assistant may use:
 // 75 percent, rounded down so the reserve exists at small budgets, but at least one call so
@@ -268,6 +282,9 @@ func scrubCredentials(s string) string {
 // llmCompleteFn is a variable so tests can stub inference without a network call.
 var llmCompleteFn = llmComplete
 
+// llmTransport is a test seam for HTTP transport while keeping CheckRedirect: noRedirects.
+var llmTransport http.RoundTripper
+
 // redactKey removes a credential from a message. Provider SDKs put the key in the request
 // URL, and Go's transport errors quote that URL, so an unsanitised error can carry the key
 // into an API response and into the persisted session file.
@@ -286,7 +303,10 @@ func llmComplete(providerID, modelID string, req llmRequest) (string, error) {
 	if !provider.hasModel(modelID) {
 		return "", fmt.Errorf("model %q is not allowlisted for provider %s", modelID, provider.ID)
 	}
-	key := os.Getenv(provider.KeyEnv)
+	key := req.apiKey
+	if key == "" {
+		key = os.Getenv(provider.KeyEnv)
+	}
 	if key == "" {
 		return "", fmt.Errorf("no API key configured for provider %s (%s)", provider.ID, provider.KeyEnv)
 	}
@@ -303,7 +323,7 @@ func llmComplete(providerID, modelID string, req llmRequest) (string, error) {
 	)
 	switch provider.Kind {
 	case "openai":
-		out, err = openAICompatComplete(provider.BaseURL, modelID, key, req)
+		out, err = openAICompatComplete(provider, modelID, key, req)
 	case "cloudflare":
 		out, err = cloudflareComplete(provider, modelID, key, req)
 	default:
@@ -311,7 +331,14 @@ func llmComplete(providerID, modelID string, req llmRequest) (string, error) {
 	}
 	if err != nil {
 		// One scrubbing point for every provider, so no caller has to remember.
-		return "", fmt.Errorf("%s", redactKey(err.Error(), key))
+		var statusErr *llmHTTPStatusError
+		if errors.As(err, &statusErr) {
+			return "", &llmHTTPStatusError{
+				statusCode: statusErr.statusCode,
+				msg:        scrubSecret(statusErr.Error(), key),
+			}
+		}
+		return "", fmt.Errorf("%s", scrubSecret(err.Error(), key))
 	}
 	// A hostile or misconfigured upstream could echo the credential back in its output.
 	if strings.Contains(out, key) {
@@ -326,7 +353,16 @@ func completeForSession(s *InterviewSession, req llmRequest) (string, error) {
 	return llmCompleteFn(providerID, modelID, req)
 }
 
-func openAICompatComplete(baseURL, modelID, apiKey string, req llmRequest) (string, error) {
+func completeWithSnapshot(snap sessionLLMSnapshot, req llmRequest) (string, error) {
+	if snap.err != nil {
+		return "", snap.err
+	}
+	req.apiKey = snap.apiKey
+	req.ctx = snap.ctx
+	return llmCompleteFn(snap.providerID, snap.modelID, req)
+}
+
+func openAICompatComplete(provider *LLMProvider, modelID, apiKey string, req llmRequest) (string, error) {
 	messages := make([]map[string]string, 0, 2)
 	if req.System != "" {
 		messages = append(messages, map[string]string{"role": "system", "content": req.System})
@@ -337,43 +373,62 @@ func openAICompatComplete(baseURL, modelID, apiKey string, req llmRequest) (stri
 		"model":    modelID,
 		"messages": messages,
 	}
-	if req.Temperature > 0 {
+	useTemperature := true
+	tokenLimitField := "max_tokens"
+	switch provider.ID {
+	case "openai":
+		// The allowlisted GPT-6 models reason by default and reject custom sampling.
+		useTemperature = false
+		tokenLimitField = "max_completion_tokens"
+	case "gemini":
+		// Google deprecates custom sampling from Gemini 3.6 onward.
+		useTemperature = modelID == "gemini-2.5-pro"
+	}
+	if useTemperature && req.Temperature > 0 {
 		body["temperature"] = req.Temperature
 	}
 	if req.MaxTokens > 0 {
-		body["max_tokens"] = req.MaxTokens
+		body[tokenLimitField] = req.MaxTokens
 	}
 
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return "", fmt.Errorf("marshal request: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	parentCtx := req.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
 	defer cancel()
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/chat/completions", bytes.NewReader(raw))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(provider.BaseURL, "/")+"/chat/completions", bytes.NewReader(raw))
 	if err != nil {
 		return "", fmt.Errorf("build request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 
-	resp, err := (&http.Client{Timeout: 2 * time.Minute, CheckRedirect: noRedirects}).Do(httpReq)
+	resp, err := (&http.Client{Timeout: 2 * time.Minute, CheckRedirect: noRedirects, Transport: llmTransport}).Do(httpReq)
 	if err != nil {
 		return "", fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", &llmHTTPStatusError{
+			statusCode: resp.StatusCode,
+			msg:        fmt.Sprintf("provider returned HTTP %d", resp.StatusCode),
+		}
+	}
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return "", fmt.Errorf("read response: %w", err)
 	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("provider returned HTTP %d", resp.StatusCode)
-	}
 
 	var parsed struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
@@ -384,7 +439,14 @@ func openAICompatComplete(baseURL, modelID, apiKey string, req llmRequest) (stri
 	if len(parsed.Choices) == 0 {
 		return "", fmt.Errorf("provider returned no choices")
 	}
-	return parsed.Choices[0].Message.Content, nil
+	choice := parsed.Choices[0]
+	if strings.TrimSpace(choice.Message.Content) == "" {
+		if choice.FinishReason == "length" {
+			return "", errors.New("provider reached its completion token limit without returning text")
+		}
+		return "", errors.New("provider returned no completion text")
+	}
+	return choice.Message.Content, nil
 }
 
 func cloudflareComplete(provider *LLMProvider, modelID, apiKey string, req llmRequest) (string, error) {
@@ -399,13 +461,21 @@ func cloudflareComplete(provider *LLMProvider, modelID, apiKey string, req llmRe
 	}
 	messages = append(messages, map[string]string{"role": "user", "content": req.Prompt})
 
-	raw, err := json.Marshal(map[string]interface{}{"messages": messages})
+	body := map[string]interface{}{"messages": messages}
+	if req.MaxTokens > 0 {
+		body["max_tokens"] = req.MaxTokens
+	}
+	raw, err := json.Marshal(body)
 	if err != nil {
 		return "", fmt.Errorf("marshal request: %w", err)
 	}
 	url := fmt.Sprintf("%s/%s/ai/run/%s", strings.TrimRight(provider.BaseURL, "/"), accountID, modelID)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	parentCtx := req.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
 	defer cancel()
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
@@ -415,17 +485,20 @@ func cloudflareComplete(provider *LLMProvider, modelID, apiKey string, req llmRe
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 
-	resp, err := (&http.Client{Timeout: 2 * time.Minute, CheckRedirect: noRedirects}).Do(httpReq)
+	resp, err := (&http.Client{Timeout: 2 * time.Minute, CheckRedirect: noRedirects, Transport: llmTransport}).Do(httpReq)
 	if err != nil {
 		return "", fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", &llmHTTPStatusError{
+			statusCode: resp.StatusCode,
+			msg:        fmt.Sprintf("provider returned HTTP %d", resp.StatusCode),
+		}
+	}
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return "", fmt.Errorf("read response: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("provider returned HTTP %d", resp.StatusCode)
 	}
 
 	// Workers AI returns result.response for text models. Some models return an
@@ -460,21 +533,33 @@ func handleLLMConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type providerView struct {
-		ID         string     `json:"id"`
-		Label      string     `json:"label"`
-		Models     []LLMModel `json:"models"`
-		Configured bool       `json:"configured"`
+		ID                    string     `json:"id"`
+		Label                 string     `json:"label"`
+		Models                []LLMModel `json:"models"`
+		Configured            bool       `json:"configured"`
+		TemporaryKeySupported bool       `json:"temporaryKeySupported"`
 	}
 	views := make([]providerView, 0, len(llmProviders))
 	for i := range llmProviders {
 		p := &llmProviders[i]
 		views = append(views, providerView{
-			ID: p.ID, Label: p.Label, Models: p.Models, Configured: providerConfigured(p),
+			ID:                    p.ID,
+			Label:                 p.Label,
+			Models:                p.Models,
+			Configured:            providerConfigured(p),
+			TemporaryKeySupported: providerSupportsTemporaryKey(p),
 		})
 	}
 	providerID, modelID := defaultLLMSelection()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"providers": views,
-		"default":   map[string]string{"provider": providerID, "model": modelID},
+		"providers":                  views,
+		"default":                    map[string]string{"provider": providerID, "model": modelID},
+		"interviewerTokenRequired":   interviewerAuthEnabled(),
+		"interviewerAccessMode":      interviewerAccessMode(),
+		"interviewerAuthorized":      isInterviewer(r),
+		"temporaryKeysAllowed":       temporaryKeysAllowed(r),
+		"researchSearchConfigured":   researchSearchKey() != "",
+		"verifiedCodingPilotEnabled": verifiedCodingPilotEnabled(),
+		"verifiedCodingPilotTracks":  verifiedCodingPilotTracksMap(),
 	})
 }

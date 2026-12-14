@@ -11,5 +11,6 @@
     "cpp": "class Solution {\npublic:\n    void designFeatureStore() {\n        // Your code here: Provide a high-level design document in comments.\n        // Consider outlining:\n        // 1. Data Ingestion\n        // 2. Feature Transformation\n        // 3. Offline Storage\n        // 4. Online Serving\n        // 5. Feature Versioning\n        // 6. Feature Monitoring\n        // 7. Metadata Management\n    }\n};",
     "java": "class Solution {\n    public void designFeatureStore() {\n        // Your code here: Provide a high-level design document in comments.\n        // Consider outlining:\n        // 1. Data Ingestion\n        // 2. Feature Transformation\n        // 3. Offline Storage\n        // 4. Online Serving\n        // 5. Feature Versioning\n        // 6. Feature Monitoring\n        // 7. Metadata Management\n    }\n}",
     "python": "def design_feature_store():\n    # Your code here: Provide a high-level design document in comments.\n    # Consider outlining:\n    # 1. Data Ingestion\n    # 2. Feature Transformation\n    # 3. Offline Storage\n    # 4. Online Serving\n    # 5. Feature Versioning\n    # 6. Feature Monitoring\n    # 7. Metadata Management\n    pass"
-  }
+  },
+  "Type": "system_design"
 }

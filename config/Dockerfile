@@ -34,7 +34,13 @@ RUN apt-get update \
 
 # Static Docker client only. The daemon is the host's, reached through the mounted socket.
 ARG DOCKER_CLI_VERSION=27.3.1
-RUN curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz" \
+ARG TARGETARCH
+RUN case "${TARGETARCH}" in \
+        amd64) docker_arch=x86_64 ;; \
+        arm64) docker_arch=aarch64 ;; \
+        *) echo "Unsupported Docker CLI target architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://download.docker.com/linux/static/stable/${docker_arch}/docker-${DOCKER_CLI_VERSION}.tgz" \
         | tar -xz --strip-components=1 -C /usr/local/bin docker/docker \
     && docker --version
 

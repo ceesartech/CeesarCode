@@ -42,9 +42,15 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
 
 # Go.
 ARG GO_VERSION=1.23.4
-RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+ARG TARGETARCH
+RUN case "${TARGETARCH}" in \
+        amd64|arm64) ;; \
+        *) echo "Unsupported Go target architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" \
         | tar -C /usr/local -xzf - \
-    && ln -sf /usr/local/go/bin/go /usr/local/bin/go
+    && ln -sf /usr/local/go/bin/go /usr/local/bin/go \
+    && go version
 
 # Rust.
 ENV RUSTUP_HOME=/usr/local/rustup \

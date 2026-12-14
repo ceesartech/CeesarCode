@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -33,7 +34,6 @@ type Config struct {
 	// clone-and-run instance is never reachable from the network by accident.
 	Bind                    string
 	FrontendOrigin          string
-	ExecutorMode            string
 	LogLevel                string
 	EnablePairProgramming   bool
 	EnableSystemDesignAgent bool
@@ -54,7 +54,6 @@ func initConfig() {
 		Port:                    getEnvOrDefault("PORT", "8080"),
 		Bind:                    getEnvOrDefault("CQ_BIND", "127.0.0.1"),
 		FrontendOrigin:          getEnvOrDefault("FRONTEND_ORIGIN", "http://localhost:5173"),
-		ExecutorMode:            getEnvOrDefault("EXECUTOR_MODE", "stub"),
 		LogLevel:                getEnvOrDefault("LOG_LEVEL", "info"),
 		EnablePairProgramming:   getEnvBoolOrDefault("ENABLE_PAIR_PROGRAMMING", true),
 		EnableSystemDesignAgent: getEnvBoolOrDefault("ENABLE_SYSTEM_DESIGN_AGENT", true),
@@ -72,7 +71,7 @@ func initConfig() {
 	distDir = getEnv("CQ_WEB_DIR", "")
 
 	log.Printf("CeesarCode starting in %s environment", config.AppEnv)
-	log.Printf("Config: Bind=%s Port=%s ExecutorMode=%s LogLevel=%s", config.Bind, config.Port, config.ExecutorMode, config.LogLevel)
+	log.Printf("Config: Bind=%s Port=%s LogLevel=%s", config.Bind, config.Port, config.LogLevel)
 }
 
 func getEnvOrDefault(key, defaultValue string) string {
@@ -160,7 +159,7 @@ type Problem struct {
 	Statement   string            `json:"Statement"`
 	Languages   []string          `json:"Languages"`
 	Stub        map[string]string `json:"Stub"`
-	Type        string            `json:"Type,omitempty"`        // "coding" or "system_design"
+	Type        string            `json:"Type,omitempty"`        // "coding", "system_design", or "draft"
 	DrawingData string            `json:"DrawingData,omitempty"` // Excalidraw drawing data (JSON string)
 	IsMultiPart bool              `json:"IsMultiPart,omitempty"` // Whether this is a multi-part question
 	Parts       []Part            `json:"Parts,omitempty"`       // Additional parts (Part 2, 3, etc.) - Part 1 uses Statement field
@@ -182,6 +181,7 @@ type ExecJob struct {
 	Language       string `json:"language"`
 	Mode           string `json:"mode"` // "judge" or "run"
 	Stdin          string `json:"stdin,omitempty"`
+	StdinOnly      bool   `json:"stdin_only,omitempty"` // Judge inputs never enter the submission mount.
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	MemoryMB       int    `json:"memory_mb"`
 	CPUs           int    `json:"cpus,omitempty"`
@@ -326,9 +326,17 @@ func callExecutor(job ExecJob) ([]byte, error) {
 
 // writeJSONError sends a JSON error body so the frontend's fetch handlers can parse it.
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSONErrorWithCode(w, status, "", msg)
+}
+
+func writeJSONErrorWithCode(w http.ResponseWriter, status int, code, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	payload := map[string]string{"error": msg}
+	if code != "" {
+		payload["code"] = code
+	}
+	json.NewEncoder(w).Encode(payload)
 }
 
 type AgentRequest struct {
@@ -356,6 +364,31 @@ var dataDir = "./data/problems"
 var distDir = ""
 
 func main() {
+	checkLLMRollback := flag.Bool("check-llm-rollback", false, "exit non-zero if persisted active temporary-mode sessions exist or the session store cannot be inspected")
+	issueSetupCode := flag.Bool("issue-setup-code", false, "mint a one-time local interviewer pairing code over the local control socket")
+	flag.Parse()
+	if *checkLLMRollback {
+		if _, err := checkLLMRollbackPreflight(); err != nil {
+			log.Printf("llm rollback preflight failed: %v", err)
+			os.Exit(1)
+		}
+		log.Printf("llm rollback preflight passed: no active temporary-mode sessions")
+		return
+	}
+	if *issueSetupCode {
+		if !localPairingEnabled() {
+			log.Printf("local pairing is not enabled (set CQ_LOCAL_PAIRING=1)")
+			os.Exit(1)
+		}
+		code, err := requestSetupCodeFromSocket(pairingSocketPath())
+		if err != nil {
+			log.Printf("failed to issue setup code: %v", err)
+			os.Exit(1)
+		}
+		fmt.Printf("One-time interviewer setup code (valid 5 minutes): %s\n", code)
+		return
+	}
+
 	// Initialize configuration from environment
 	initConfig()
 
@@ -404,10 +437,15 @@ func main() {
 	// The AI provider allowlist and current selection.
 	mux.HandleFunc("/api/v1/llm/config", handleLLMConfig)
 
+	// Opt-in local HTTPS browser pairing routes.
+	mux.HandleFunc("/api/v1/interviewer/pair", handleInterviewerPair)
+	mux.HandleFunc("/api/v1/interviewer/sign-out", handleInterviewerSignOut)
+
 	// Generated question pools. Registered before the session routes so the more specific
 	// pattern wins.
 	mux.HandleFunc("/api/v1/interviews/pools", writeAfterReturn(handleInterviewPools))
 	mux.HandleFunc("/api/v1/interviews/pools/", writeAfterReturn(handleInterviewPoolRoutes))
+	mux.HandleFunc("/api/v1/interviews/research-draft", writeAfterReturn(handleResearchDraft))
 
 	// Interview mode: timed, server-owned sessions over the same sandbox.
 	mux.HandleFunc("/api/v1/interviews/tracks", writeAfterReturn(handleInterviewTracks))
@@ -427,9 +465,18 @@ func main() {
 		mux.Handle("/", staticHandler(webRoot))
 	}
 
+	if localPairingEnabled() {
+		ln, err := startPairingControlSocket(pairingSocketPath())
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer ln.Close()
+		log.Printf("local pairing control socket listening at %s", pairingSocketPath())
+	}
+
 	addr := listenAddr(config.Bind, config.Port)
 	log.Printf("CeesarCode server starting on %s (env: %s)", addr, config.AppEnv)
-	if interviewerToken() == "" {
+	if !interviewerAuthEnabled() {
 		log.Printf("interviewer actions are unauthenticated (local practice mode); set CQ_INTERVIEWER_TOKEN to require a token")
 	}
 	server := newServer(addr, noStoreAPI(limitBodies(mux)))
@@ -662,25 +709,56 @@ func getProblem(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(p)
 }
 func loadProblem(id string) Problem {
-	manifestPath, err := safeJoin(dataDir, id, "manifest.json")
-	if err != nil {
-		return Problem{}
-	}
-	b, err := os.ReadFile(manifestPath)
-	if err != nil {
-		// Only log if it's not a missing file (which is expected for some directories)
-		if !os.IsNotExist(err) {
-			log.Printf("Error loading problem %s: %v", id, err)
-		}
-		return Problem{}
-	}
-	var p Problem
-	if err := json.Unmarshal(b, &p); err != nil {
-		log.Printf("Error unmarshaling problem %s: %v", id, err)
-		return Problem{}
+	p, err := readProblemManifest(id)
+	if err != nil && !os.IsNotExist(err) {
+		log.Printf("Error loading problem %q: %v", id, err)
 	}
 	return p
 }
+
+func readProblemManifest(id string) (Problem, error) {
+	manifestPath, err := safeJoin(dataDir, id, "manifest.json")
+	if err != nil {
+		return Problem{}, err
+	}
+	b, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return Problem{}, err
+	}
+	var p Problem
+	if err := json.Unmarshal(b, &p); err != nil {
+		return Problem{}, fmt.Errorf("decode manifest: %w", err)
+	}
+	if p.ID == "" {
+		return Problem{}, fmt.Errorf("manifest has no problem ID")
+	}
+	return p, nil
+}
+func isNonGradedProblemType(problemType string) bool {
+	switch strings.ToLower(strings.TrimSpace(problemType)) {
+	case "system_design", "draft":
+		return true
+	default:
+		return false
+	}
+}
+
+func checkPracticeGrading(w http.ResponseWriter, id string) bool {
+	// Older fixture-only problems may have no manifest. A broken manifest is not
+	// equivalent to an old problem and cannot grant grading eligibility.
+	p, err := readProblemManifest(id)
+	if err != nil && !os.IsNotExist(err) {
+		log.Printf("submit: cannot read problem manifest for %q: %v", id, err)
+		http.Error(w, "problem manifest is unavailable", http.StatusInternalServerError)
+		return false
+	}
+	if isNonGradedProblemType(p.Type) {
+		http.Error(w, "practice submission is not supported for non-graded problems", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
 func submit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", 405)
@@ -700,6 +778,9 @@ func submit(w http.ResponseWriter, r *http.Request) {
 	pdir, err := safeJoin(dataDir, partSegs...)
 	if err != nil {
 		http.Error(w, "invalid problem id", 400)
+		return
+	}
+	if !checkPracticeGrading(w, req.ProblemID) {
 		return
 	}
 	if _, statErr := os.Stat(pdir); statErr != nil {

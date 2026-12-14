@@ -221,7 +221,7 @@ func TestProviderRedirectIsNotFollowed(t *testing.T) {
 	}))
 	defer redirector.Close()
 
-	_, err := openAICompatComplete(redirector.URL, "m", "key", llmRequest{Prompt: "hi"})
+	_, err := openAICompatComplete(&LLMProvider{BaseURL: redirector.URL}, "m", "key", llmRequest{Prompt: "hi"})
 	if err == nil {
 		t.Fatal("a redirect should surface as an error")
 	}

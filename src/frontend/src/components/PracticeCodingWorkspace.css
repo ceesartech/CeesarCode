@@ -1,0 +1,127 @@
+.cq-practice-coding-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cq-practice-editor-area {
+  position: relative;
+  flex: 1 1 260px;
+  min-height: 200px;
+  overflow: hidden;
+}
+
+.cq-practice-io-deck {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  align-items: start;
+  gap: 10px;
+  padding: 10px 14px 14px;
+  overflow-y: auto;
+  max-height: 46%;
+  flex-shrink: 0;
+}
+
+.cq-practice-input-card,
+.cq-practice-result-card {
+  min-width: 0;
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cq-practice-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cq-practice-mode-group {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.cq-practice-stdin-textarea {
+  width: 100%;
+  min-height: 68px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 4px;
+  font-family: "SF Mono", Monaco, "Cascadia Code", "Roboto Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  box-sizing: border-box;
+}
+
+.cq-practice-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 4px;
+  font-family: "SF Mono", Monaco, "Cascadia Code", "Roboto Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+}
+
+.cq-practice-results-grid {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.cq-practice-action-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.cq-practice-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+@media (min-width: 951px) and (max-height: 620px) {
+  .cq-practice-coding-pane {
+    overflow-y: auto;
+  }
+
+  .cq-practice-editor-area {
+    flex: 0 0 240px;
+  }
+
+  .cq-practice-io-deck {
+    max-height: none;
+    overflow: visible;
+  }
+}
+
+@media (max-width: 950px) {
+  .cq-practice-coding-pane {
+    overflow: visible;
+  }
+
+  .cq-practice-editor-area {
+    flex: none;
+    height: 360px;
+  }
+
+  .cq-practice-io-deck {
+    max-height: none;
+    overflow: visible;
+  }
+}

@@ -2,7 +2,7 @@
 
 ## Overview
 
-CeesarCode includes an AI-powered **Pair Programming** and **System Design** agent that provides interactive assistance during coding sessions. The agent acts as a collaborative partner, offering suggestions while keeping the developer in control.
+The practice **Pair Programming** and **System Design** agent offers suggestions, not grades. This older agent uses server-configured credentials and is separate from [interview provider setup](LOCAL_INTERVIEW_SETUP.md), interviewer feedback, and automated verdicts.
 
 ## Philosophy
 
