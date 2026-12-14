@@ -1,0 +1,34 @@
+# Localhost HTTPS and browser-pairing overlay for docker-compose.yml.
+# Start with: make start
+#
+# Ports are intentionally not redefined here to avoid Docker Compose list merging.
+# `make start` passes CQ_PUBLISH=127.0.0.1:8443 so the base service's
+# port mapping and CQ_PUBLISHED_ADDR both bind 127.0.0.1:8443 -> container 8080.
+# Only the public CA, leaf cert, and leaf key are mounted read-only; ca.key stays
+# outside container mounts.
+
+services:
+  app:
+    environment:
+      # This explicit profile uses browser pairing instead of the manual token/proxy path.
+      CQ_INTERVIEWER_TOKEN: ""
+      CQ_BEHIND_TLS_PROXY: ""
+      CQ_LOCAL_PAIRING: "1"
+      # Explicitly opt in only to exercise the verified coding pilot locally.
+      CQ_VERIFIED_CODING_PILOT: "${CQ_VERIFIED_CODING_PILOT:-0}"
+      CQ_VERIFIED_CODING_PILOT_MLE: "${CQ_VERIFIED_CODING_PILOT_MLE:-0}"
+      CQ_VERIFIED_CODING_PILOT_QUANT_RESEARCH: "${CQ_VERIFIED_CODING_PILOT_QUANT_RESEARCH:-0}"
+      CQ_LOCAL_PAIRING_ORIGIN: "https://127.0.0.1:8443"
+      CQ_PAIRING_SOCKET: "/run/ceesarcode/pairing.sock"
+      CQ_TLS_CERT: "/etc/ceesarcode/tls/localhost.crt"
+      CQ_TLS_KEY: "/etc/ceesarcode/tls/localhost.key"
+    volumes:
+      - ${CQ_LOCAL_TLS_DIR:-${HOME}/.config/ceesarcode/local-tls}/ca.crt:/etc/ceesarcode/tls/ca.crt:ro
+      - ${CQ_LOCAL_TLS_DIR:-${HOME}/.config/ceesarcode/local-tls}/localhost.crt:/etc/ceesarcode/tls/localhost.crt:ro
+      - ${CQ_LOCAL_TLS_DIR:-${HOME}/.config/ceesarcode/local-tls}/localhost.key:/etc/ceesarcode/tls/localhost.key:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--cacert", "/etc/ceesarcode/tls/ca.crt", "https://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

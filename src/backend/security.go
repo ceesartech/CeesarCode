@@ -26,14 +26,37 @@ func interviewerToken() string {
 	return os.Getenv("CQ_INTERVIEWER_TOKEN")
 }
 
-// requireInterviewer guards interviewer-only actions. With no token configured the server is
+// interviewerAuthEnabled reports whether interviewer actions require authentication,
+// either via a static CQ_INTERVIEWER_TOKEN or via opt-in local HTTPS browser pairing.
+func interviewerAuthEnabled() bool {
+	return interviewerToken() != "" || localPairingEnabled()
+}
+
+func interviewerAccessMode() string {
+	if localPairingEnabled() {
+		return "local-pairing"
+	}
+	if interviewerToken() != "" {
+		return "token"
+	}
+	return "none"
+}
+
+// requireInterviewer guards interviewer-only actions. With no auth configured the server is
 // in local practice mode and the action is allowed; startup refuses that mode on any bind
-// other than loopback, so an exposed server always has a token.
+// other than loopback, so an exposed server always has auth.
 func requireInterviewer(w http.ResponseWriter, r *http.Request) bool {
-	want := interviewerToken()
-	if want == "" {
+	if !interviewerAuthEnabled() {
 		return true
 	}
+	if localPairingEnabled() {
+		if !isPairedInterviewer(r) {
+			writeJSONError(w, http.StatusUnauthorized, "interviewer pairing required")
+			return false
+		}
+		return true
+	}
+	want := interviewerToken()
 	got := r.Header.Get(interviewerTokenHeader)
 	if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
 		writeJSONError(w, http.StatusUnauthorized, "interviewer token required")
@@ -71,16 +94,15 @@ func isLoopbackBind(bind string) bool {
 // private fixtures. Loopback and local practice mode stay frictionless.
 func validateStartupSecurity(bind string) error {
 	reachable := networkReachable(bind)
-	token := interviewerToken()
-	if reachable && token == "" {
+	if reachable && !interviewerAuthEnabled() {
 		return fmt.Errorf("refusing to bind %q without CQ_INTERVIEWER_TOKEN: a server reachable from the "+
 			"network must protect interviewer actions; set the token, bind 127.0.0.1, or publish "+
 			"only to a loopback address", bind)
 	}
 	// A shared runtime volume lets one candidate's container read another job's staged
 	// private inputs. That is tolerable for one person practising, never for real interviews.
-	if token != "" && os.Getenv("CQ_SANDBOX_SCOPE") == "volume" {
-		return fmt.Errorf("refusing CQ_SANDBOX_SCOPE=volume while CQ_INTERVIEWER_TOKEN is set: a shared " +
+	if interviewerAuthEnabled() && os.Getenv("CQ_SANDBOX_SCOPE") == "volume" {
+		return fmt.Errorf("refusing CQ_SANDBOX_SCOPE=volume while interviewer authentication is enabled: a shared " +
 			"sandbox volume breaks isolation between candidates; use a container engine with " +
 			"volume subpath support and leave CQ_SANDBOX_SCOPE unset")
 	}
@@ -93,6 +115,26 @@ func validateStartupSecurity(bind string) error {
 			if _, err := os.Stat(f); err != nil {
 				return fmt.Errorf("TLS file %s is not readable: %w", f, err)
 			}
+		}
+	}
+	if localPairingEnabled() {
+		if interviewerToken() != "" {
+			return fmt.Errorf("refusing CQ_LOCAL_PAIRING=1 with CQ_INTERVIEWER_TOKEN: choose one interviewer auth mode")
+		}
+		if os.Getenv("CQ_BEHIND_TLS_PROXY") == "1" {
+			return fmt.Errorf("refusing CQ_LOCAL_PAIRING=1 with CQ_BEHIND_TLS_PROXY=1: local pairing requires direct HTTPS")
+		}
+		if reachable {
+			return fmt.Errorf("refusing CQ_LOCAL_PAIRING=1 on non-loopback bind/publish %q: local pairing is loopback-only", bind)
+		}
+		if cert == "" || key == "" {
+			return fmt.Errorf("refusing CQ_LOCAL_PAIRING=1 without CQ_TLS_CERT and CQ_TLS_KEY: local pairing requires direct HTTPS")
+		}
+		if _, _, err := canonicalPairingOrigin(); err != nil {
+			return fmt.Errorf("refusing CQ_LOCAL_PAIRING=1 with invalid origin: %w", err)
+		}
+		if err := validatePairingSocketPath(pairingSocketPath()); err != nil {
+			return fmt.Errorf("refusing CQ_LOCAL_PAIRING=1 with invalid socket: %w", err)
 		}
 	}
 	// The interviewer token is a bearer credential. Over plain HTTP anyone on the path can
@@ -165,13 +207,70 @@ func operatorOnly(next http.HandlerFunc) http.HandlerFunc {
 }
 
 // isInterviewer reports, without writing a response, whether the caller may see
-// interviewer-only data. With no token configured every caller may.
+// interviewer-only data. With no auth configured every caller may.
 func isInterviewer(r *http.Request) bool {
-	want := interviewerToken()
-	if want == "" {
+	if !interviewerAuthEnabled() {
 		return true
 	}
+	if localPairingEnabled() {
+		return isPairedInterviewer(r)
+	}
+	want := interviewerToken()
 	return subtle.ConstantTimeCompare([]byte(r.Header.Get(interviewerTokenHeader)), []byte(want)) == 1
+}
+
+func isLocalEndpoint(addr string) bool {
+	host := addr
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	return strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback())
+}
+
+// Local plaintext requires a loopback peer, a loopback authority, and a loopback-only
+// deployment. Docker port publication and Host/X-Forwarded-Proto headers are not proof of TLS.
+// Local pairing mode always requires direct TLS (r.TLS != nil).
+func isSecureTransport(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if localPairingEnabled() {
+		return false
+	}
+	if os.Getenv("CQ_BEHIND_TLS_PROXY") == "1" {
+		return true
+	}
+	return isLocalEndpoint(r.RemoteAddr) &&
+		isLocalEndpoint(r.Host) &&
+		isLoopbackBind(getEnvOrDefault("CQ_BIND", "127.0.0.1"))
+}
+
+// temporaryKeysAllowed reports whether the caller may submit or manage temporary provider
+// API keys: requires temporary keys enabled, interviewer auth configured, valid
+// authentication, and a secure local/TLS/proxy boundary.
+func temporaryKeysAllowed(r *http.Request) bool {
+	return !temporaryKeysDisabled() && interviewerAuthEnabled() && isInterviewer(r) && isSecureTransport(r)
+}
+
+// requireTemporaryKeyAccess enforces the security boundary for temporary-key operations.
+func requireTemporaryKeyAccess(w http.ResponseWriter, r *http.Request) bool {
+	if !interviewerAuthEnabled() {
+		writeJSONError(w, http.StatusForbidden, "interviewer authentication must be configured to use temporary API keys")
+		return false
+	}
+	if !requireInterviewer(w, r) {
+		return false
+	}
+	if !isSecureTransport(r) {
+		writeJSONError(w, http.StatusForbidden, "temporary API keys require HTTPS, a trusted TLS proxy, or loopback")
+		return false
+	}
+	return true
 }
 
 // unsafeWebRootMarkers are entries that mean a directory is a project or data root rather

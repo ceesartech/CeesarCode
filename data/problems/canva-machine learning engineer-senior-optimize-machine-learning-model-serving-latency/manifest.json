@@ -11,5 +11,6 @@
     "cpp": "class Solution {\npublic:\n    void optimizeServingLatency() {\n        // Your code here: Provide a high-level plan in comments.\n        // 1. Profiling and Monitoring (Tools: Prometheus, Grafana, tracing)\n        // 2. Hardware Optimization (GPU, CPU)\n        // 3. Model Optimization (Quantization, Pruning)\n        // 4. Serving Infrastructure (Caching, Load Balancing, Batching, Async)\n        // 5. Code Optimization (Data Structures, Algorithm Efficiency)\n    }\n};",
     "java": "class Solution {\n    public void optimizeServingLatency() {\n        // Your code here: Provide a high-level plan in comments.\n        // 1. Profiling and Monitoring (Tools: Prometheus, Grafana, tracing)\n        // 2. Hardware Optimization (GPU, CPU)\n        // 3. Model Optimization (Quantization, Pruning)\n        // 4. Serving Infrastructure (Caching, Load Balancing, Batching, Async)\n        // 5. Code Optimization (Data Structures, Algorithm Efficiency)\n    }\n}",
     "python": "def optimize_serving_latency():\n    # Your code here: Provide a high-level plan in comments.\n    # 1. Profiling and Monitoring (Tools: Prometheus, Grafana, tracing)\n    # 2. Hardware Optimization (GPU, CPU)\n    # 3. Model Optimization (Quantization, Pruning)\n    # 4. Serving Infrastructure (Caching, Load Balancing, Batching, Async)\n    # 5. Code Optimization (Data Structures, Algorithm Efficiency)\n    pass"
-  }
+  },
+  "Type": "system_design"
 }

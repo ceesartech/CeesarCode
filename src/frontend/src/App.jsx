@@ -1,12 +1,40 @@
-import React, { useEffect, useState, useRef, lazy, Suspense, useLayoutEffect, useMemo, useCallback } from 'react'
+import React, { useEffect, useState, useRef, lazy, Suspense, useMemo, useCallback } from 'react'
 import './monacoSetup'
 import '@excalidraw/excalidraw/index.css'
 import Editor from '@monaco-editor/react'
-import { Terminal } from '@xterm/xterm'
-import { FitAddon } from '@xterm/addon-fit'
-import '@xterm/xterm/css/xterm.css'
 import { AgentPanel } from './components/AgentPanel'
+import HomePage from './components/HomePage'
+import './components/HomePage.css'
+import PracticeCatalog, { filterAndSortCatalogProblems, getProblemHref, getProblemTitle, isDraftProblem, isSystemDesignProblem } from './components/PracticeCatalog'
+import PracticeStatement from './components/PracticeStatement'
+import './components/PracticeCatalog.css'
+import PracticeProblemState, { canRunOrSubmitProblem } from './components/PracticeProblemState'
+import PracticeCodingWorkspace from './components/PracticeCodingWorkspace'
+import {
+  PRACTICE_RUN_TIMEOUT_MS,
+  PRACTICE_SUBMIT_TIMEOUT_MS,
+  buildPracticeRunPayload,
+  buildPracticeSubmitPayload,
+  carryPracticeCodeForward,
+  createIdleRunState,
+  createIdleSubmitState,
+  createPracticeActionSlot,
+  createPracticeInputState,
+  executePracticeRequest,
+  getPracticeContextKey,
+  markRunStateStale,
+  markSubmitStateStale,
+  parseRunResponse,
+  parseSubmitResponse,
+  practiceFilesForCode,
+  resolveEffectiveProgramInput,
+  switchPracticeInputMode,
+  updatePracticeCustomInput
+} from './practiceExecution'
 import InterviewSession from './components/InterviewSession'
+import { confirmExitInterview } from './components/InterviewUI'
+import { parseRouteFromHash, routeToHash } from './appRoute'
+import { captureInterviewerAccess, fetchLLMConfig, requestAsInterviewer } from './interviewApi'
 
 // ===== SVG Icon Components - Replace emojis with clean icons =====
 const IconPlay = ({ size = 14 }) => (
@@ -80,21 +108,6 @@ const IconFileText = ({ size = 32 }) => (
     <line x1="16" y1="13" x2="8" y2="13"/>
     <line x1="16" y1="17" x2="8" y2="17"/>
     <line x1="10" y1="9" x2="8" y2="9"/>
-  </svg>
-)
-
-const IconMonitor = ({ size = 14 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <rect x="2" y="3" width="20" height="14" rx="2" ry="2"/>
-    <line x1="8" y1="21" x2="16" y2="21"/>
-    <line x1="12" y1="17" x2="12" y2="21"/>
-  </svg>
-)
-
-const IconBook = ({ size = 14 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M4,19.5A2.5,2.5,0,0,1,6.5,17H20"/>
-    <path d="M6.5,2H20V22H6.5A2.5,2.5,0,0,1,4,19.5v-15A2.5,2.5,0,0,1,6.5,2Z"/>
   </svg>
 )
 
@@ -464,114 +477,6 @@ const styles = {
     shadowMd: '0 4px 6px -1px rgba(0, 0, 0, 0.3), 0 2px 4px -2px rgba(0, 0, 0, 0.3)',
     shadowLg: '0 10px 15px -3px rgba(0, 0, 0, 0.4), 0 4px 6px -4px rgba(0, 0, 0, 0.4)'
   }
-}
-
-// Terminal component using xterm.js (output only)
-const TerminalComponent = ({ output, theme, isDarkMode, version }) => {
-  const terminalRef = useRef(null)
-  const terminalInstanceRef = useRef(null)
-  const fitAddonRef = useRef(null)
-  const isReadyRef = useRef(false)
-  const placeholderMessage = 'Run your code to see output here...'
-
-  useEffect(() => {
-    if (!terminalRef.current) return
-
-    const terminal = new Terminal({
-      theme: {
-        background: isDarkMode ? '#1E1E1E' : '#0D1117',
-        foreground: isDarkMode ? '#D4D4D4' : '#C9D1D9',
-        cursor: isDarkMode ? '#D4D4D4' : '#C9D1D9',
-        selection: isDarkMode ? '#264F78' : '#264F78',
-        black: '#000000',
-        red: '#CD3131',
-        green: '#0DBC79',
-        yellow: '#E5E510',
-        blue: '#2472C8',
-        magenta: '#BC3FBC',
-        cyan: '#11A8CD',
-        white: '#E5E5E5',
-        brightBlack: '#666666',
-        brightRed: '#F14C4C',
-        brightGreen: '#23D18B',
-        brightYellow: '#F5F543',
-        brightBlue: '#3B8EEA',
-        brightMagenta: '#D670D6',
-        brightCyan: '#29B8DB',
-        brightWhite: '#E5E5E5'
-      },
-      fontSize: 13,
-      fontFamily: '"SF Mono", Monaco, "Cascadia Code", "Roboto Mono", Consolas, monospace',
-      lineHeight: 1.5,
-      cursorBlink: false,
-      cursorStyle: 'block',
-      scrollback: 2000,
-      convertEol: true,
-      allowTransparency: true,
-      rendererType: 'canvas',
-      disableStdin: true
-    })
-
-    const fitAddon = new FitAddon()
-    terminal.loadAddon(fitAddon)
-    terminal.open(terminalRef.current)
-
-    const initialize = () => {
-      if (!fitAddonRef.current) return
-      fitAddon.fit()
-      isReadyRef.current = true
-    }
-    // Fit after the terminal is mounted per xterm.js guidelines
-    requestAnimationFrame(initialize)
-
-    terminalInstanceRef.current = terminal
-    fitAddonRef.current = fitAddon
-
-    const handleResize = () => {
-      if (isReadyRef.current && fitAddonRef.current) {
-        fitAddonRef.current.fit()
-      }
-    }
-    window.addEventListener('resize', handleResize)
-
-    return () => {
-      window.removeEventListener('resize', handleResize)
-      isReadyRef.current = false
-      terminal.dispose()
-      terminalInstanceRef.current = null
-      fitAddonRef.current = null
-    }
-  }, [isDarkMode])
-
-  useEffect(() => {
-    if (!terminalInstanceRef.current || !isReadyRef.current) return
-
-    const term = terminalInstanceRef.current
-    term.reset()
-
-    const normalized = (output ?? placeholderMessage)
-      .replace(/\r\n/g, '\n')
-      .replace(/\r/g, '\n')
-      .split('\n')
-
-    normalized.forEach(line => {
-      term.writeln(line)
-    })
-    term.scrollToBottom()
-  }, [output, version])
-
-  useEffect(() => {
-    if (!isReadyRef.current || !fitAddonRef.current) return
-    requestAnimationFrame(() => {
-      if (fitAddonRef.current) {
-        fitAddonRef.current.fit()
-      }
-    })
-  }, [output, version])
-
-  return (
-    <div ref={terminalRef} style={{ width: '100%', height: '100%', boxSizing: 'border-box' }} />
-  )
 }
 
 // JupyterLite component for ML notebook functionality
@@ -1004,69 +909,6 @@ const LoadingSpinner = ({ theme }) => (
   }} />
 )
 
-const TestResult = ({ test, index, theme }) => {
-  const getStatusColor = (status) => {
-    switch (status) {
-      case 'AC': return theme.success
-      case 'WA': return theme.error
-      case 'TLE': return '#FFA500' // Orange
-      case 'RE': return theme.error
-      case 'IE': return theme.error
-      default: return theme.textSecondary
-    }
-  }
-
-  const getStatusText = (status) => {
-    switch (status) {
-      case 'AC': return 'Accepted'
-      case 'WA': return 'Wrong Answer'
-      case 'TLE': return 'Time Limit Exceeded'
-      case 'RE': return 'Runtime Error'
-      case 'IE': return 'Internal Error'
-      default: return status
-    }
-  }
-
-  return (
-    <tr style={{
-      borderBottom: `1px solid ${theme.border}`,
-      backgroundColor: test.status === 'AC' ? `${theme.success}08` : 'transparent'
-    }}>
-      <td style={{ padding: '12px', color: theme.text, fontWeight: '500' }}>{test.name}</td>
-      <td style={{ padding: '12px' }}>
-        <span style={{
-          color: getStatusColor(test.status),
-          fontWeight: 'bold',
-          fontSize: '12px',
-          padding: '4px 8px',
-          borderRadius: '4px',
-          backgroundColor: `${getStatusColor(test.status)}15`,
-          border: `1px solid ${getStatusColor(test.status)}25`
-        }}>
-          {getStatusText(test.status)}
-        </span>
-      </td>
-      <td style={{
-        padding: '12px',
-        color: theme.textSecondary,
-        fontSize: '14px',
-        fontFamily: 'monospace'
-      }}>
-        {test.time_ms}ms
-      </td>
-      <td style={{
-        padding: '12px',
-        color: test.message ? theme.error : theme.success,
-        fontSize: '12px',
-        maxWidth: '300px',
-        wordWrap: 'break-word'
-      }}>
-        {test.message || 'Passed'}
-      </td>
-    </tr>
-  )
-}
-
 // Error boundary component for safe rendering
 class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -1135,30 +977,6 @@ const safeArrayAccess = (array, operation = 'length') => {
   return operation === 'length' ? array.length : array
 }
 
-// Language configuration for universal file handling
-const LANGUAGE_CONFIG = {
-  python: { extension: 'py', fileName: 'Main.py' },
-  cpp: { extension: 'cpp', fileName: 'Main.cpp' },
-  c: { extension: 'cpp', fileName: 'Main.cpp' }, // C uses .cpp for simplicity
-  java: { extension: 'java', fileName: 'Main.java' },
-  kotlin: { extension: 'kt', fileName: 'Main.kt' },
-  scala: { extension: 'scala', fileName: 'Main.scala' },
-  go: { extension: 'go', fileName: 'main.go' },
-  rust: { extension: 'rs', fileName: 'main.rs' },
-  swift: { extension: 'swift', fileName: 'main.swift' },
-  ruby: { extension: 'rb', fileName: 'main.rb' },
-  javascript: { extension: 'js', fileName: 'main.js' },
-  typescript: { extension: 'ts', fileName: 'main.ts' },
-  bash: { extension: 'sh', fileName: 'script.sh' },
-  sh: { extension: 'sh', fileName: 'script.sh' },
-  sql: { extension: 'txt', fileName: 'code.txt' }
-}
-
-// Get file name for a given language
-const getFileNameForLanguage = (language) => {
-  return LANGUAGE_CONFIG[language]?.fileName || 'code.txt'
-}
-
 // Map language names to Monaco Editor language IDs
 const getMonacoLanguage = (language) => {
   const languageMap = {
@@ -1211,12 +1029,6 @@ function AppContent() {
   const [code, setCode] = useState('')
   const [partCodes, setPartCodes] = useState({}) // Store code for each part: { 0: 'code1', 1: 'code2', ... }
   const [submittedParts, setSubmittedParts] = useState({}) // Track which parts have been submitted: { 0: true, 1: true, ... }
-  const [result, setResultState] = useState(null)
-  const [consoleVersion, setConsoleVersion] = useState(0)
-  const setResult = useCallback((value) => {
-    setResultState(value)
-    setConsoleVersion(prev => prev + 1)
-  }, [setResultState, setConsoleVersion])
   const [isDarkMode, setIsDarkMode] = useState(() => {
     // Load dark mode preference from localStorage
     const saved = localStorage.getItem('ceesarcode-dark-mode')
@@ -1226,11 +1038,28 @@ function AppContent() {
   // Use ref to track Excalidraw data to prevent infinite loops
   const excalidrawDataRef = useRef('')
   const [isLoadingProblems, setIsLoadingProblems] = useState(true)
-  const [isLoadingProblem, setIsLoadingProblem] = useState(false)
+  const [catalogStatus, setCatalogStatus] = useState('loading') // 'loading' | 'ready' | 'error'
+  const [catalogError, setCatalogError] = useState(null)
+  const [problemLoadId, setProblemLoadId] = useState(null)
+  const [problemLoadStatus, setProblemLoadStatus] = useState('idle') // 'idle' | 'loading' | 'ready' | 'not-found' | 'error'
+  const [problemLoadError, setProblemLoadError] = useState(null)
+  const [problemRetryNonce, setProblemRetryNonce] = useState(0)
   const [isRunning, setIsRunning] = useState(false)
   const [error, setError] = useState(null)
   const [retryCount, setRetryCount] = useState(0)
   const [isBackendConnected, setIsBackendConnected] = useState(true)
+  const [interviewerAuthorized, setInterviewerAuthorized] = useState(false)
+  const [isAuthoringMode, setIsAuthoringMode] = useState(false)
+  const catalogAbortRef = useRef(null)
+  const [practiceInputByContext, setPracticeInputByContext] = useState({})
+  const [runState, setRunState] = useState(() => createIdleRunState())
+  const [submitState, setSubmitState] = useState(() => createIdleSubmitState())
+  const [practiceAction] = useState(createPracticeActionSlot)
+  const practiceContextRef = useRef('')
+  const latestCodeRef = useRef(code)
+  latestCodeRef.current = code
+  const latestLanguageRef = useRef(selectedLanguage)
+  latestLanguageRef.current = selectedLanguage
   const [showCreateProblem, setShowCreateProblem] = useState(false)
   const [newProblem, setNewProblem] = useState({
     title: '',
@@ -1249,48 +1078,71 @@ function AppContent() {
   
   // Search and sort state
   const [searchQuery, setSearchQuery] = useState('')
-  const [sortField, setSortField] = useState('none') // 'none', 'name', 'type'
-  const [sortDirection, setSortDirection] = useState('asc') // 'asc', 'desc'
-  
-  // Memoized filtered and sorted problems list
-  // Uses optimized algorithms:
-  // - Search: O(n) case-insensitive substring matching
-  // - Sort: JavaScript's Timsort algorithm O(n log n)
+  const [catalogSortOrder, setCatalogSortOrder] = useState('title-asc')
+  const [catalogProblemType, setCatalogProblemType] = useState('all')
+
+  // Single catalog request path with timeout and abort handling
+  const loadProblems = useCallback(async () => {
+    if (catalogAbortRef.current) {
+      catalogAbortRef.current.abort()
+    }
+    const controller = new AbortController()
+    catalogAbortRef.current = controller
+    const timeoutId = setTimeout(() => controller.abort(), 15000)
+
+    setIsLoadingProblems(true)
+    setCatalogStatus('loading')
+    setCatalogError(null)
+
+    try {
+      const response = await fetch('/api/problems', {
+        method: 'GET',
+        mode: 'same-origin',
+        credentials: 'same-origin',
+        redirect: 'error',
+        signal: controller.signal
+      })
+      if (!response.ok) {
+        throw new Error(`Failed to fetch problems (HTTP ${response.status})`)
+      }
+      const data = await response.json()
+      if (!Array.isArray(data)) {
+        throw new Error('Invalid catalog response')
+      }
+      if (catalogAbortRef.current !== controller) return
+      setProblems(data)
+      setCatalogStatus('ready')
+      setCatalogError(null)
+      setError(null)
+      setIsBackendConnected(true)
+    } catch (err) {
+      if (catalogAbortRef.current !== controller) {
+        return
+      }
+      const message = err && err.name === 'AbortError'
+        ? 'Request timed out while loading practice problems.'
+        : (err?.message || 'Failed to load practice problems.')
+      console.error('Error fetching problems:', err)
+      setIsBackendConnected(false)
+      setCatalogStatus('error')
+      setCatalogError(message)
+    } finally {
+      clearTimeout(timeoutId)
+      if (catalogAbortRef.current === controller) {
+        setIsLoadingProblems(false)
+      }
+    }
+  }, [])
+
+  // Memoized filtered and sorted problems list for learner/authoring sidebar
   const filteredAndSortedProblems = useMemo(() => {
-    let result = [...problems]
-    
-    // Filter by search query (case-insensitive substring match)
-    if (searchQuery.trim()) {
-      const query = searchQuery.toLowerCase().trim()
-      result = result.filter(problem => {
-        const title = (problem.Title || problem.title || '').toLowerCase()
-        const type = (problem.Type || problem.type || 'coding').toLowerCase()
-        // Search in both title and type
-        return title.includes(query) || type.includes(query)
-      })
-    }
-    
-    // Sort by field if specified
-    if (sortField !== 'none') {
-      result.sort((a, b) => {
-        let valueA, valueB
-        
-        if (sortField === 'name') {
-          valueA = (a.Title || a.title || '').toLowerCase()
-          valueB = (b.Title || b.title || '').toLowerCase()
-        } else if (sortField === 'type') {
-          valueA = (a.Type || a.type || 'coding').toLowerCase()
-          valueB = (b.Type || b.type || 'coding').toLowerCase()
-        }
-        
-        // Use localeCompare for proper string comparison
-        const comparison = valueA.localeCompare(valueB)
-        return sortDirection === 'asc' ? comparison : -comparison
-      })
-    }
-    
-    return result
-  }, [problems, searchQuery, sortField, sortDirection])
+    return filterAndSortCatalogProblems(problems, {
+      searchQuery,
+      sortOrder: catalogSortOrder,
+      problemType: catalogProblemType,
+      includeDrafts: Boolean(interviewerAuthorized && isAuthoringMode)
+    })
+  }, [problems, searchQuery, catalogSortOrder, catalogProblemType, interviewerAuthorized, isAuthoringMode])
   
   // Save system design drawing to backend
   const saveSystemDesignDrawing = async (problemId, drawingData) => {
@@ -1311,33 +1163,55 @@ function AppContent() {
   // Delete a problem
   const deleteProblem = async (problemId) => {
     try {
-      console.log('Deleting problem:', problemId)
-      const response = await fetch(`/api/problems/${problemId}`, {
-        method: 'DELETE'
-      })
-      
-      console.log('Delete response status:', response.status, response.statusText)
-      
-      if (!response.ok) {
-        const errorText = await response.text()
-        console.error('Delete error response:', errorText)
-        throw new Error(`Failed to delete problem (${response.status}): ${errorText}`)
-      }
-      
-      // Remove from local state
+      await requestAsInterviewer(`/api/problems/${encodeURIComponent(problemId)}`, { method: 'DELETE' })
       setProblems(prev => prev.filter(p => (p.ID || p.id) !== problemId))
-      
-      // Clear selection if deleted problem was selected
-      if (selectedProblem && (selectedProblem.ID || selectedProblem.id) === problemId) {
-        setSelectedProblem(null)
-        setCode('')
-        setResult(null)
+      if (route.problemId === problemId) {
+        navigateTo({ view: 'practice', problemId: null, interviewIntent: null })
       }
-      
-      console.log('Problem deleted successfully')
     } catch (err) {
       console.error('Error deleting problem:', err)
       alert('Failed to delete problem: ' + err.message)
+    }
+  }
+
+  const handleClearAllProblems = async () => {
+    if (!window.confirm('This will remove ALL questions, including default and sample questions. Are you sure?')) {
+      return
+    }
+    setIsLoadingProblems(true)
+    try {
+      const data = await requestAsInterviewer('/api/problems/clear', { method: 'POST' })
+      alert(data?.message || `Cleared ${data?.count || 0} problems`)
+      if (route.problemId) {
+        navigateTo({ view: 'practice', problemId: null, interviewIntent: null })
+      }
+      await loadProblems()
+    } catch (err) {
+      console.error('Error clearing all problems:', err)
+      alert('Failed to clear all problems: ' + (err.message || 'Unknown error'))
+    } finally {
+      setIsLoadingProblems(false)
+    }
+  }
+
+  const handleCleanAIProblems = async () => {
+    if (isLoadingProblems) return
+    if (!window.confirm('This will remove all AI-generated problems. Are you sure?')) {
+      return
+    }
+    setIsLoadingProblems(true)
+    try {
+      const data = await requestAsInterviewer('/api/agent/clean', { method: 'POST' })
+      alert(data?.message || `Cleaned ${data?.count || 0} AI-generated problems`)
+      if (route.problemId) {
+        navigateTo({ view: 'practice', problemId: null, interviewIntent: null })
+      }
+      await loadProblems()
+    } catch (err) {
+      console.error('Error cleaning AI problems:', err)
+      alert('Failed to clean AI problems: ' + (err.message || 'Unknown error'))
+    } finally {
+      setIsLoadingProblems(false)
     }
   }
   
@@ -1365,10 +1239,23 @@ function AppContent() {
   const [isSubmittingCode, setIsSubmittingCode] = useState(false)
   const [uploadedFiles, setUploadedFiles] = useSafeArrayState([])
   const [isJupyterMode, setIsJupyterMode] = useState(false)
-  const [isInterviewMode, setIsInterviewMode] = useState(false)
-  const [jupyterCells, setJupyterCells] = useState([
-    { id: 1, code: '', output: '', isRunning: false, hasExecuted: false }
-  ])
+  const [locationHash, setLocationHash] = useState(() => window.location.hash)
+  const currentHashRef = useRef(locationHash)
+  const activeInterviewRoundRef = useRef(false)
+  const handleActiveRoundChange = useCallback((active) => { activeInterviewRoundRef.current = Boolean(active) }, [])
+  const route = useMemo(() => parseRouteFromHash(locationHash), [locationHash])
+  const isInterviewMode = route.view === 'interview'
+  const [showAuthoringTools, setShowAuthoringTools] = useState(false)
+  const navigateTo = useCallback((nextRoute) => {
+    const nextHash = routeToHash(nextRoute)
+    if (window.location.hash !== nextHash) {
+      const nextUrl = `${window.location.pathname}${window.location.search}${nextHash}`
+      window.history.pushState(null, '', nextUrl)
+      currentHashRef.current = nextHash
+      setLocationHash(nextHash)
+    }
+    setShowAuthoringTools(false)
+  }, [])
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [showAgent, setShowAgent] = useState(false)
   const [agentRequest, setAgentRequest] = useState({
@@ -1389,10 +1276,7 @@ function AppContent() {
   const [useCustomRole, setUseCustomRole] = useState(false)
   const [isGeneratingQuestions, setIsGeneratingQuestions] = useState(false)
   const [agentResult, setAgentResult] = useState(null)
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
-    // Always start with sidebar visible (not collapsed)
-    return false
-  })
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(true)
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     const saved = localStorage.getItem('ceesarcode-sidebar-width')
     return saved ? parseInt(saved) : 320
@@ -1407,29 +1291,8 @@ function AppContent() {
     const saved = localStorage.getItem('ceesarcode-left-pane-width')
     return saved ? parseFloat(saved) : 45
   })
-  const problemHeaderRef = useRef(null)
-  const [problemHeaderMetrics, setProblemHeaderMetrics] = useState({ top: 56, height: 32 })
-  useLayoutEffect(() => {
-    if (sidebarCollapsed) return
-
-    const updateHeaderMetrics = () => {
-      if (!problemHeaderRef.current) return
-      const rect = problemHeaderRef.current.getBoundingClientRect()
-      setProblemHeaderMetrics({
-        top: rect.top,
-        height: rect.height || 32
-      })
-    }
-
-    updateHeaderMetrics()
-    window.addEventListener('resize', updateHeaderMetrics)
-    window.addEventListener('scroll', updateHeaderMetrics, true)
-
-    return () => {
-      window.removeEventListener('resize', updateHeaderMetrics)
-      window.removeEventListener('scroll', updateHeaderMetrics, true)
-    }
-  }, [sidebarCollapsed, leftPaneWidth, selectedProblem])
+  const practiceTitleRef = useRef(null)
+  const isDesignPractice = isSystemDesignProblem(selectedProblem)
   const [consoleHeight, setConsoleHeight] = useState(() => {
     const saved = localStorage.getItem('ceesarcode-console-height')
     return saved ? parseInt(saved) : 200
@@ -1484,7 +1347,6 @@ function AppContent() {
   ]
 
   const theme = isDarkMode ? styles.dark : styles.light
-  const collapsedButtonTop = problemHeaderMetrics.top + (problemHeaderMetrics.height - 24) / 2
 
   // Keyboard shortcut functions
   const toggleComment = () => {
@@ -1591,7 +1453,7 @@ function AppContent() {
 
   const clearCode = () => {
     if (window.confirm('Are you sure you want to clear all code?')) {
-      setCode('')
+      handleCodeChange('')
     }
   }
 
@@ -1693,11 +1555,7 @@ function AppContent() {
     localStorage.setItem('ceesarcode-dark-mode', JSON.stringify(newDarkMode))
   }
 
-  const toggleSidebar = () => {
-    const newCollapsed = !sidebarCollapsed
-    setSidebarCollapsed(newCollapsed)
-    localStorage.setItem('ceesarcode-sidebar-collapsed', JSON.stringify(newCollapsed))
-  }
+  const toggleSidebar = () => setSidebarCollapsed((collapsed) => !collapsed)
 
   // Sidebar resize handler
   useEffect(() => {
@@ -1921,8 +1779,6 @@ function AppContent() {
       questionType: agentRequest.questionType || 'coding', // Question type: coding or system_design
       includeMultiPart: agentRequest.includeMultiPart || false // Whether to include multi-part questions
     }
-    
-    console.log('Sending request:', { ...requestData, apiKey: requestData.apiKey ? '***' + requestData.apiKey.slice(-4) : 'empty' })
 
     setIsGeneratingQuestions(true)
     setAgentResult(null)
@@ -1960,17 +1816,7 @@ function AppContent() {
 
       if (result.status === 'success') {
         // Refresh the problems list to include the new generated problems
-        const fetchProblems = async () => {
-          try {
-            const response = await fetch('/api/problems')
-            if (!response.ok) throw new Error('Failed to fetch problems')
-            const data = await response.json()
-            setProblems(data)
-          } catch (err) {
-            console.error('Error fetching problems:', err)
-          }
-        }
-        await fetchProblems()
+        await loadProblems()
         const problemCount = result.problems ? result.problems.length : 0
         alert(`Successfully generated ${problemCount} questions!`)
       } else {
@@ -2326,86 +2172,6 @@ function AppContent() {
     return languageConstructs.some(pattern => pattern.test(line))
   }
 
-  const handleKeyDown = (e) => {
-    // This function is now mainly for Jupyter cells (textarea)
-    // Monaco Editor handles its own keyboard shortcuts
-    
-    // Handle Tab key for indentation
-    if (e.key === 'Tab') {
-      handleTabKey(e)
-      return
-    }
-    
-    // Handle Enter key for auto-indentation
-    if (e.key === 'Enter') {
-      handleEnterKey(e)
-      return
-    }
-    
-    // Handle Backspace for smart deletion
-    if (e.key === 'Backspace') {
-      handleSmartBackspace(e)
-      return
-    }
-    
-    // Handle auto-closing brackets, parentheses, and quotes
-    // Also handle smart skipping of closing brackets/quotes
-    if (['(', '[', '{', '"', "'", ')', ']', '}'].includes(e.key)) {
-      handleAutoClose(e)
-      return
-    }
-    
-    // Handle Ctrl/Cmd + Enter to run code
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      e.preventDefault()
-      if (selectedProblem && code.trim() && !isRunning) {
-        runCode()
-      }
-      return
-    }
-    
-    // Handle Ctrl/Cmd + / for comment toggle
-    if ((e.ctrlKey || e.metaKey) && e.key === '/') {
-      e.preventDefault()
-      toggleComment()
-      return
-    }
-    
-    // Handle Ctrl/Cmd + D for duplicate line
-    if ((e.ctrlKey || e.metaKey) && e.key === 'd') {
-      e.preventDefault()
-      duplicateLine()
-      return
-    }
-    
-    // Handle Ctrl/Cmd + L for clear code
-    if ((e.ctrlKey || e.metaKey) && e.key === 'l') {
-      e.preventDefault()
-      clearCode()
-      return
-    }
-    
-    // Handle Ctrl/Cmd + Shift + F for format code
-    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'F') {
-      e.preventDefault()
-      formatCode()
-      return
-    }
-    
-    // Handle Escape to go back to problems list
-    if (e.key === 'Escape' && selectedProblem) {
-      setSelectedProblem(null)
-      return
-    }
-    
-    // Handle Ctrl/Cmd + Shift + ? for shortcuts
-    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === '?') {
-      e.preventDefault()
-      setShowShortcuts(true)
-      return
-    }
-  }
-
   // Apply autocomplete suggestion
   const applyAutocomplete = (suggestion) => {
     const textarea = document.querySelector('textarea')
@@ -2470,6 +2236,7 @@ function AppContent() {
 
   // Handle code input changes
   const handleCodeChange = (newCode) => {
+    latestCodeRef.current = newCode || ''
     setCode(newCode || '')
     // Save to part-specific storage for multi-part questions
     if (selectedProblem && (selectedProblem.IsMultiPart || selectedProblem.isMultiPart)) {
@@ -3674,53 +3441,32 @@ function AppContent() {
     return () => textarea.removeEventListener('focus', handleFocus)
   }, [code]) // Re-attach when code changes (textarea might be recreated)
 
-  // Handle browser back/forward navigation
+  // Sync route state with browser hashchange and Back/Forward navigation
   useEffect(() => {
-    const handlePopState = (event) => {
-      console.log('Pop state:', event.state)
-      if (event.state) {
-        const { problemId } = event.state
-        if (problemId) {
-          // Just select the problem
-          const problem = problems.find(p => p.ID === problemId)
-          if (problem) {
-            setSelectedProblem(problem)
-            setResult(null)
-            setError(null)
-            setJupyterCells([{ id: 1, code: '', output: '', isRunning: false, hasExecuted: false }])
-          }
-        } else {
-          // Go back to problem list
-          setSelectedProblem(null)
-          setResult(null)
-          setError(null)
-          setJupyterCells([{ id: 1, code: '', output: '', isRunning: false }])
-        }
-      } else {
-        // No state means we're at the root/home page
-        setSelectedProblem(null)
-        setResult(null)
-        setError(null)
-        setJupyterCells([{ id: 1, code: '', output: '', isRunning: false }])
-        setShowCreateProblem(false)
-        // Ensure URL is clean for home page
-        if (window.location.hash) {
-          window.history.replaceState({ page: 'home' }, '', '/')
-        }
+    const syncRoute = () => {
+      const previousHash = currentHashRef.current
+      const nextHash = window.location.hash
+      if (nextHash === previousHash) return
+      const leavingInterview = parseRouteFromHash(previousHash).view === 'interview' && parseRouteFromHash(nextHash).view !== 'interview'
+      if (!confirmExitInterview(leavingInterview && activeInterviewRoundRef.current, window.confirm.bind(window))) {
+        // A same-document Back already applied the target URL. Restore the
+        // interview without remounting it or replacing the previous entry.
+        window.history.pushState(null, '', `${window.location.pathname}${window.location.search}${previousHash}`)
+        return
       }
+      currentHashRef.current = nextHash
+      setLocationHash(nextHash)
+      setShowAuthoringTools(false)
     }
 
-    // Initialize home state on app load
-    if (!window.history.state) {
-      window.history.replaceState({ page: 'home' }, '', '/')
-    }
-
-    window.addEventListener('popstate', handlePopState)
+    window.addEventListener('hashchange', syncRoute)
+    window.addEventListener('popstate', syncRoute)
 
     return () => {
-      window.removeEventListener('popstate', handlePopState)
+      window.removeEventListener('hashchange', syncRoute)
+      window.removeEventListener('popstate', syncRoute)
     }
-  }, [problems])
+  }, [])
 
 
   const handleFileUpload = async (event) => {
@@ -3802,11 +3548,7 @@ function AppContent() {
       if (successCount > 0) {
         alert(`Successfully uploaded ${successCount} out of ${questions.length} questions!`)
         // Refresh the problems list
-        const response = await fetch('/api/problems')
-        if (response.ok) {
-          const data = await response.json()
-          setProblems(data)
-        }
+        await loadProblems()
       } else {
         alert('Failed to upload any questions. Please check the JSON format.')
       }
@@ -3841,311 +3583,171 @@ function AppContent() {
     }
   }
 
-  const fetchUploadedFiles = async (problemId) => {
+  const fetchUploadedFiles = async (problemId, navigationSignal) => {
+    const timeout = AbortSignal.timeout(15000)
+    const signal = navigationSignal ? AbortSignal.any([navigationSignal, timeout]) : timeout
     try {
-      const response = await fetch(`/api/problem/${problemId}/files`)
-      if (response.ok) {
-        const files = await response.json()
-        // Multiple safety checks to ensure files is always an array
-        let safeFiles = []
-        if (Array.isArray(files)) {
-          safeFiles = files
-        } else if (files && typeof files === 'object') {
-          // If it's an object but not an array, try to convert or use empty array
-          safeFiles = []
-          console.warn('Expected array but got object for uploaded files:', files)
-        } else if (files === null || files === undefined) {
-          safeFiles = []
-          console.warn('Received null/undefined for uploaded files, using empty array')
-        } else {
-          safeFiles = []
-          console.warn('Unexpected data type for uploaded files:', typeof files, files)
-        }
-        setUploadedFiles(safeFiles)
-      } else {
-        // If response is not ok, set to empty array
-        console.warn('Failed to fetch uploaded files, status:', response.status)
-        setUploadedFiles([])
-      }
+      const response = await fetch(`/api/problem/${encodeURIComponent(problemId)}/files`, {
+        redirect: 'error',
+        signal
+      })
+      if (!response.ok) throw new Error(`Failed to fetch uploaded files (HTTP ${response.status})`)
+      const files = await response.json()
+      if (!Array.isArray(files)) throw new Error('Invalid uploaded files response')
+      if (!navigationSignal?.aborted) setUploadedFiles(files)
     } catch (err) {
+      if (navigationSignal?.aborted) return
       console.error('Failed to fetch uploaded files:', err)
-      // Always ensure uploadedFiles is an array even on error
       setUploadedFiles([])
     }
   }
 
-  // Jupyter cell functions
-  const addJupyterCell = () => {
-    const newCell = {
-      id: Date.now(),
-      code: '',
-      output: '',
-      isRunning: false,
-      hasExecuted: false
-    }
-    setJupyterCells([...jupyterCells, newCell])
-  }
-
-  const updateJupyterCell = (id, code) => {
-    setJupyterCells(jupyterCells.map(cell =>
-      cell.id === id ? { ...cell, code } : cell
-    ))
-  }
-
-  const runAllJupyterCells = async () => {
-    if (jupyterCells.length === 0) return
-
-    // Mark all cells as running
-    setJupyterCells(jupyterCells.map(cell => ({ ...cell, isRunning: true, output: '' })))
-
-    for (let i = 0; i < jupyterCells.length; i++) {
-      const cell = jupyterCells[i]
-      if (!cell.code.trim()) continue
-
-      try {
-        // Get all previously executed cells up to this one
-        const previousCells = jupyterCells.slice(0, i).filter(c => c.hasExecuted)
-
-        let accumulatedCode = ''
-        let files = {}
-
-        // Create appropriate file based on selected language
-        const fileName = getFileNameForLanguage(selectedLanguage)
-        
-        if (selectedLanguage === 'scala') {
-          // For Scala, we can accumulate but it's more complex due to object-oriented nature
-          // For now, just run the current cell
-          files[fileName] = cell.code
-        } else {
-          // For most languages, accumulate code from previous cells
-          accumulatedCode = previousCells.map(c => c.code).join('\n') + '\n' + cell.code
-          files[fileName] = accumulatedCode
-        }
-
-        const response = await fetch('/api/submit', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            problemId: selectedProblem?.ID || 'jupyter-cell',
-            language: selectedLanguage,
-            files: files
-          })
-        })
-
-        const result = await response.json()
-
-        let output = ''
-        if (result.result) {
-          output = result.result
-        } else if (result.verdict === 'Accepted') {
-          output = 'Cell executed successfully'
-        } else if (result.error) {
-          output = `Error: ${result.error}`
-        } else if (result.tests && result.tests.length > 0) {
-          const errorMsg = result.tests[0]?.message || 'Execution failed'
-          output = `${errorMsg}`
-        } else {
-          output = 'Cell executed'
-        }
-
-        // Update cell with result
-        setJupyterCells(prevCells =>
-          prevCells.map(c =>
-            c.id === cell.id ? { ...c, isRunning: false, output: output, hasExecuted: true } : c
-          )
-        )
-
-        // Small delay between cells for better UX
-        await new Promise(resolve => setTimeout(resolve, 100))
-
-      } catch (error) {
-        setJupyterCells(prevCells =>
-          prevCells.map(c =>
-            c.id === cell.id ? { ...c, isRunning: false, output: `Error: ${error.message}` } : c
-          )
-        )
-      }
-    }
-  }
-
-  const clearAllJupyterOutputs = () => {
-    setJupyterCells(jupyterCells.map(cell => ({ ...cell, output: '' })))
-  }
-
-  const runJupyterCell = async (id) => {
-    const cell = jupyterCells.find(c => c.id === id)
-    if (!cell) return
-
-    // Update cell to show running state
-    setJupyterCells(jupyterCells.map(c =>
-      c.id === id ? { ...c, isRunning: true, output: '' } : c
-    ))
-
-    try {
-      // Get all previously executed cells up to this one
-      const cellIndex = jupyterCells.findIndex(c => c.id === id)
-      const previousCells = jupyterCells.slice(0, cellIndex).filter(c => c.hasExecuted)
-
-      let accumulatedCode = ''
-      let files = {}
-
-      // Create appropriate file based on selected language
-      const fileName = getFileNameForLanguage(selectedLanguage)
-      
-      if (selectedLanguage === 'scala') {
-        // For Scala, we can accumulate but it's more complex due to object-oriented nature
-        // For now, just run the current cell
-        files[fileName] = cell.code
-      } else {
-        // For most languages, accumulate code from previous cells
-        accumulatedCode = previousCells.map(c => c.code).join('\n') + '\n' + cell.code
-        files[fileName] = accumulatedCode
-      }
-
-      const response = await fetch('/api/submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          problemId: selectedProblem?.ID || 'jupyter-cell',
-          language: selectedLanguage,
-          files: files
-        })
-      })
-
-      const result = await response.json()
-
-      let output = ''
-      if (result.result) {
-        output = result.result
-      } else if (result.verdict === 'Accepted') {
-        output = 'Cell executed successfully'
-      } else if (result.error) {
-        output = `Error: ${result.error}`
-      } else if (result.tests && result.tests.length > 0) {
-        const errorMsg = result.tests[0]?.message || 'Execution failed'
-        output = `${errorMsg}`
-      } else {
-        output = 'Cell executed'
-      }
-
-      setJupyterCells(jupyterCells.map(c =>
-        c.id === id ? { ...c, isRunning: false, output: output, hasExecuted: true } : c
-      ))
-    } catch (err) {
-      setJupyterCells(jupyterCells.map(c =>
-        c.id === id ? { ...c, isRunning: false, output: `Error: ${err.message}` } : c
-      ))
-    }
-  }
-
-  const deleteJupyterCell = (id) => {
-    if (jupyterCells.length > 1) {
-      setJupyterCells(jupyterCells.filter(cell => cell.id !== id))
-    }
-  }
-
-  const clearJupyterCell = (id) => {
-    setJupyterCells(jupyterCells.map(cell =>
-      cell.id === id ? { ...cell, code: '', output: '', hasExecuted: false } : cell
-    ))
-  }
-
-  const clearJupyterCellOutput = (id) => {
-    setJupyterCells(jupyterCells.map(cell =>
-      cell.id === id ? { ...cell, output: '' } : cell
-    ))
-  }
-
-  // Handle initial URL hash for deep linking
+  // Load catalog and check authoring access when entering practice view
   useEffect(() => {
-    const handleInitialUrl = () => {
-      const hash = window.location.hash
+    if (route.view !== 'practice') {
+      setInterviewerAuthorized(false)
+      setIsAuthoringMode(false)
+      return undefined
+    }
 
-      if (hash.startsWith('#problem=')) {
-        const hashParams = hash.substring(1) // Remove the #
-        const params = new URLSearchParams(hashParams)
-        const problemId = decodeURIComponent(params.get('problem') || '')
-        const view = params.get('view')
+    loadProblems()
 
-        // Wait for problems to load, then navigate
-        const checkProblems = () => {
-          if (problems.length > 0) {
-            const problem = problems.find(p => (p.ID || p.id) === problemId)
-            if (problem) {
-              setSelectedProblem(problem)
-              setResult(null)
-              setError(null)
-              setJupyterCells([{ id: 1, code: '', output: '', isRunning: false, hasExecuted: false }])
-            }
-          } else {
-            setTimeout(checkProblems, 100)
+    let cancelled = false
+    const isCurrentAccess = captureInterviewerAccess()
+    fetchLLMConfig()
+      .then((config) => {
+        if (!cancelled && isCurrentAccess()) {
+          const authorized = Boolean(config && config.interviewerAuthorized)
+          setInterviewerAuthorized(authorized)
+          if (!authorized) {
+            setIsAuthoringMode(false)
           }
         }
-        checkProblems()
-      } else {
-        // Initialize home state if no hash
-        if (!window.history.state) {
-          window.history.replaceState({ page: 'home' }, '', '/')
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setInterviewerAuthorized(false)
+          setIsAuthoringMode(false)
         }
-        // Ensure we're on home page
-        setSelectedProblem(null)
-        setResult(null)
-        setError(null)
-        setJupyterCells([{ id: 1, code: '', output: '', isRunning: false }])
-      }
-    }
+      })
 
-    handleInitialUrl()
-  }, [problems])
+    return () => {
+      cancelled = true
+      const controller = catalogAbortRef.current
+      catalogAbortRef.current = null
+      controller?.abort()
+    }
+  }, [route.view, loadProblems])
 
   useEffect(() => {
-    const fetchProblems = async (retryCount = 0) => {
+    if (route.view !== 'practice') return
+    if (!route.problemId || problemLoadStatus === 'ready' && problemLoadId === route.problemId) {
+      practiceTitleRef.current?.focus()
+    }
+  }, [route.view, route.problemId, problemLoadId, problemLoadStatus])
+
+  // Load individual problem on deep-link (#problem=<id>) without redirecting on 404
+  useEffect(() => {
+    setIsFullscreen(false)
+    if (route.view !== 'practice' || !route.problemId) {
+      setSelectedProblem(null)
+      setProblemLoadId(null)
+      setProblemLoadStatus('idle')
+      setProblemLoadError(null)
+      setSelectedPart(0)
+      setPartCodes({})
+      setSubmittedParts({})
+      setError(null)
+      return undefined
+    }
+
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), 15000)
+
+    let cancelled = false
+    setSelectedProblem(null)
+    setUploadedFiles([])
+    setProblemLoadId(route.problemId)
+    setProblemLoadStatus('loading')
+    setProblemLoadError(null)
+    setError(null)
+
+    const fetchProblemDetails = async () => {
       try {
-        const response = await fetch('/api/problems')
-        if (!response.ok) throw new Error('Failed to fetch problems')
-        const data = await response.json()
-        setProblems(data)
-        setError(null)
-      } catch (err) {
-        console.error('Error fetching problems:', err)
-        setIsBackendConnected(false)
-        if (retryCount < 3) {
-          setTimeout(() => fetchProblems(retryCount + 1), 1000 * (retryCount + 1))
-        } else {
-          setError('Failed to load problems. Please check if the backend is running.')
+        const response = await fetch(`/api/problem/${encodeURIComponent(route.problemId)}`, {
+          method: 'GET',
+          mode: 'same-origin',
+          credentials: 'same-origin',
+          redirect: 'error',
+          signal: controller.signal
+        })
+        if (cancelled) return
+        if (response.status === 404) {
+          setProblemLoadStatus('not-found')
+          setProblemLoadError(null)
+          return
         }
+        if (!response.ok) {
+          throw new Error(`Failed to fetch problem details (HTTP ${response.status})`)
+        }
+        const problem = await response.json()
+        if (cancelled) return
+        const pid = problem && (problem.ID || problem.id)
+        if (pid !== route.problemId) {
+          throw new Error('Invalid problem data')
+        }
+
+        setSelectedProblem(problem)
+        setProblemLoadStatus('ready')
+        setProblemLoadError(null)
+        setSelectedPart(0)
+        setPartCodes({})
+        setSubmittedParts({})
+
+        const firstLanguage = problem.Languages && problem.Languages[0] ? problem.Languages[0] : 'python'
+        setSelectedLanguage(firstLanguage)
+
+        let stubCode = ''
+        if (problem.Stub && problem.Stub[firstLanguage]) {
+          stubCode = problem.Stub[firstLanguage]
+        } else {
+          stubCode = getDefaultStubForLanguage(firstLanguage)
+        }
+        setCode(stubCode)
+        if (canRunOrSubmitProblem(problem)) fetchUploadedFiles(pid, controller.signal)
+      } catch (err) {
+        if (cancelled) return
+        if (err && err.name === 'AbortError' && controller.signal.aborted) {
+          setSelectedProblem(null)
+          setProblemLoadStatus('error')
+          setProblemLoadError('Request timed out while loading problem.')
+          return
+        }
+        console.error('Error fetching problem details:', err)
+        setSelectedProblem(null)
+        setProblemLoadStatus('error')
+        setProblemLoadError(err?.message || 'Failed to load problem details.')
       } finally {
-        setIsLoadingProblems(false)
+        clearTimeout(timeoutId)
       }
     }
-    fetchProblems()
-  }, [])
 
-  // Global keyboard shortcuts (only when not in input fields)
+    fetchProblemDetails()
+
+    return () => {
+      cancelled = true
+      clearTimeout(timeoutId)
+      controller.abort()
+    }
+  }, [route.view, route.problemId, problemRetryNonce])
+
+  // Practice shortcuts must not intercept browser controls on Home or in interviews.
   useEffect(() => {
+    if (route.view !== 'practice') return undefined
+
     const handleGlobalKeyDown = (e) => {
       // Don't trigger shortcuts when typing in input fields
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.contentEditable === 'true') {
-        return
-      }
-
-      // Global shortcuts (work anywhere)
-      
-      // F5 to run code
-      if (e.key === 'F5') {
-        e.preventDefault()
-        if (selectedProblem && code.trim() && !isRunning) {
-          runCode()
-        }
-        return
-      }
-      
-      // Ctrl/Cmd + Shift + Enter to submit code
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'Enter') {
-        e.preventDefault()
-        if (selectedProblem && code.trim() && !isSubmittingCode) {
-          submitCode()
-        }
         return
       }
 
@@ -4178,7 +3780,7 @@ function AppContent() {
         if (showShortcuts) {
           setShowShortcuts(false)
         } else if (selectedProblem) {
-          setSelectedProblem(null)
+          navigateTo({ view: 'practice', problemId: null, interviewIntent: null })
         }
         return
       }
@@ -4251,7 +3853,7 @@ function AppContent() {
 
     window.addEventListener('keydown', handleGlobalKeyDown)
     return () => window.removeEventListener('keydown', handleGlobalKeyDown)
-  }, [selectedProblem, code, isRunning, isSubmittingCode, selectedLanguage, showShortcuts, isDarkMode, selectedPart])
+  }, [route.view, navigateTo, selectedProblem, selectedLanguage, showShortcuts, isDarkMode, selectedPart, partCodes])
 
   // Clear Excalidraw canvas data when switching problems
   useEffect(() => {
@@ -4293,64 +3895,6 @@ function AppContent() {
     }
   }, [selectedProblem ? (selectedProblem.ID || selectedProblem.id) : null, selectedProblem?.DrawingData])
 
-  useEffect(() => {
-    if (!selectedProblem) {
-      setSelectedPart(0)
-      setPartCodes({})
-      setSubmittedParts({})
-      return
-    }
-
-    const fetchProblemDetails = async () => {
-      setIsLoadingProblem(true)
-      setError(null)
-      try {
-        const response = await fetch(`/api/problem/${encodeURIComponent(selectedProblem.ID)}`)
-        if (!response.ok) {
-          if (response.status === 404) {
-            throw new Error('Problem not found')
-          }
-          throw new Error('Failed to fetch problem details')
-        }
-        const problem = await response.json()
-        if (!problem || !problem.ID) {
-          throw new Error('Invalid problem data')
-        }
-
-        // Reset part selection when problem changes
-        setSelectedPart(0)
-        setPartCodes({})
-        setSubmittedParts({})
-
-        // Update language and code based on problem
-        const firstLanguage = problem.Languages && problem.Languages[0] ? problem.Languages[0] : 'python'
-        setSelectedLanguage(firstLanguage)
-
-        // Load stub code for the selected language
-        let stubCode = ''
-        if (problem.Stub && problem.Stub[firstLanguage]) {
-          // Use problem-specific stub if available
-          stubCode = problem.Stub[firstLanguage]
-        } else {
-          // Use default stub for the language
-          stubCode = getDefaultStubForLanguage(firstLanguage)
-        }
-        setCode(stubCode)
-
-        // Fetch uploaded files for this problem
-        fetchUploadedFiles(selectedProblem.ID)
-
-        setError(null)
-      } catch (err) {
-        console.error('Error fetching problem details:', err)
-        setError(`Failed to load problem details: ${err.message}`)
-      } finally {
-        setIsLoadingProblem(false)
-      }
-    }
-    fetchProblemDetails()
-  }, [selectedProblem])
-
   // Handle part switching - load code for the selected part with carry-over from previous part
   useEffect(() => {
     if (!selectedProblem) return
@@ -4360,8 +3904,8 @@ function AppContent() {
 
     if (isMultiPart && parts.length > 0) {
       // Check if we already have code for this part
-      if (partCodes[selectedPart] !== undefined && partCodes[selectedPart] !== '') {
-        // Use existing code for this part
+      if (Object.hasOwn(partCodes, selectedPart)) {
+        // Use the existing draft, including an intentional blank.
         setCode(partCodes[selectedPart])
       } else if (selectedPart > 0 && partCodes[selectedPart - 1] !== undefined && partCodes[selectedPart - 1] !== '') {
         // Carry over code from the previous part (for parts 2, 3, etc.)
@@ -4397,245 +3941,294 @@ function AppContent() {
     }
   }, [selectedPart, selectedLanguage, selectedProblem])
 
-  const submitCode = async () => {
-    if (!selectedProblem) return
-    
-    setIsSubmittingCode(true)
-    setResult(null)
-    setError(null)
+  const currentProblemId = selectedProblem ? (selectedProblem.ID || selectedProblem.id || '') : ''
+  const currentContextKey = getPracticeContextKey(currentProblemId, selectedPart)
+  const executionContext = JSON.stringify([route.view, route.problemId, currentContextKey, isJupyterMode])
+  practiceContextRef.current = executionContext
+  const canExecutePractice = route.view === 'practice' && route.problemId === currentProblemId &&
+    !isJupyterMode && canRunOrSubmitProblem(selectedProblem) && !!code.trim()
+  const currentInputState = practiceInputByContext[currentContextKey] || createPracticeInputState(currentProblemId, selectedPart)
+  const currentEffectiveInput = resolveEffectiveProgramInput(currentInputState, currentProblemId, selectedPart)
 
+  useEffect(() => {
+    setIsRunning(false)
+    setIsSubmittingCode(false)
+    setRunState(createIdleRunState())
+    setSubmitState(createIdleSubmitState())
+    return () => practiceAction.cancel()
+  }, [executionContext, practiceAction])
+
+  const editorSnapshot = { code, language: selectedLanguage, input: currentEffectiveInput }
+  const visibleRunState = runState.contextKey === executionContext && markRunStateStale(runState, editorSnapshot)
+  const visibleSubmitState = submitState.contextKey === executionContext && markSubmitStateStale(submitState, editorSnapshot)
+
+  const handlePracticeLanguageChange = (newLanguage) => {
+    latestLanguageRef.current = newLanguage
+    setSelectedLanguage(newLanguage)
+    let newCode = ''
+    if (selectedProblem && selectedProblem.Stub && selectedProblem.Stub[newLanguage]) {
+      newCode = selectedProblem.Stub[newLanguage]
+    } else {
+      newCode = getDefaultStubForLanguage(newLanguage)
+    }
+    setCode(newCode)
+  }
+
+  const handlePracticeInputModeChange = (nextMode) => {
+    setPracticeInputByContext((prev) => {
+      const existing = prev[currentContextKey] || createPracticeInputState(currentProblemId, selectedPart)
+      return {
+        ...prev,
+        [currentContextKey]: switchPracticeInputMode(existing, nextMode, currentProblemId, selectedPart)
+      }
+    })
+  }
+
+  const handlePracticeCustomInputChange = (nextValue) => {
+    setPracticeInputByContext((prev) => {
+      const existing = prev[currentContextKey] || createPracticeInputState(currentProblemId, selectedPart)
+      return {
+        ...prev,
+        [currentContextKey]: updatePracticeCustomInput(existing, nextValue)
+      }
+    })
+  }
+
+  const submitCode = async () => {
+    if (!canExecutePractice) return
+    const action = practiceAction.start(executionContext)
+    if (!action) return
+    const { contextKey, controller } = action
+
+    const submittedPart = selectedPart
+    const submittedCode = code
+    const submittedLanguage = selectedLanguage
+    const problemId = selectedProblem.ID || selectedProblem.id
     const isMultiPart = selectedProblem.IsMultiPart || selectedProblem.isMultiPart
     const parts = selectedProblem.Parts || selectedProblem.parts || []
     const totalParts = parts.length + 1
-    const isLastPart = selectedPart >= totalParts - 1
+    const isLastPart = submittedPart >= totalParts - 1
+
+    setIsSubmittingCode(true)
+    setError(null)
+    setSubmitState({
+      status: 'submitting',
+      verdict: '',
+      message: '',
+      details: null,
+      error: '',
+      stale: false,
+      contextKey,
+      snapshot: { code: submittedCode, language: submittedLanguage }
+    })
 
     try {
-      let files = {}
-      if (isJupyterMode) {
-        // For Jupyter mode, combine all executed cells
-        const executedCells = jupyterCells.filter(c => c.hasExecuted && c.code.trim())
-        const combinedCode = executedCells.map(c => c.code).join('\n')
-        const fileName = getFileNameForLanguage(selectedLanguage)
-        files[fileName] = combinedCode
-      } else {
-        // For IDE mode, use the current code
-        const fileName = getFileNameForLanguage(selectedLanguage)
-        files[fileName] = code
-      }
-
-      const response = await fetch('/api/submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ProblemID: selectedProblem.ID,
-          Language: selectedLanguage,
-          Files: files,
-          PartNumber: selectedPart // Include part number for multi-part questions
-        })
+      const payload = buildPracticeSubmitPayload({
+        problemId,
+        language: submittedLanguage,
+        files: practiceFilesForCode(submittedLanguage, submittedCode),
+        partNumber: submittedPart
       })
 
-      const result = await response.json()
-      setResult(result)
+      const res = await executePracticeRequest({
+        url: '/api/submit',
+        payload,
+        timeoutMs: PRACTICE_SUBMIT_TIMEOUT_MS,
+        signal: controller.signal
+      })
 
-      // Mark this part as submitted
-      setSubmittedParts(prev => ({
-        ...prev,
-        [selectedPart]: true
-      }))
+      if (!practiceAction.isCurrent(action, practiceContextRef.current)) {
+        return
+      }
 
-      if (result.verdict === 'Accepted') {
-        if (isMultiPart && parts.length > 0) {
+      if (!res.ok && res.error) {
+        setSubmitState({
+          status: 'error',
+          verdict: '',
+          message: '',
+          details: null,
+          error: res.error,
+          stale: false,
+          contextKey,
+          snapshot: { code: submittedCode, language: submittedLanguage }
+        })
+        return
+      }
+
+      const parsed = parseSubmitResponse(res.status, res.ok, res.rawText)
+      const editedInFlight = latestCodeRef.current !== submittedCode || latestLanguageRef.current !== submittedLanguage
+
+      if (!parsed.ok) {
+        setSubmitState({
+          status: 'error',
+          verdict: parsed.verdict,
+          message: '',
+          details: parsed.details,
+          error: parsed.error,
+          stale: editedInFlight,
+          contextKey,
+          snapshot: { code: submittedCode, language: submittedLanguage }
+        })
+        return
+      }
+
+      setSubmitState({
+        status: 'done',
+        verdict: parsed.verdict,
+        message: '',
+        details: parsed.details,
+        error: '',
+        stale: editedInFlight,
+        contextKey,
+        snapshot: { code: submittedCode, language: submittedLanguage }
+      })
+
+      if (parsed.shouldMarkSubmitted && !editedInFlight) {
+        setSubmittedParts(prev => ({
+          ...prev,
+          [submittedPart]: true
+        }))
+
+        if (isMultiPart && parts.length > 0 && parsed.shouldAdvance) {
           if (isLastPart) {
-            // All parts completed
-            alert(`🎉 Congratulations! All ${totalParts} parts submitted successfully!`)
+            alert(`Congratulations! All ${totalParts} parts submitted successfully!`)
           } else {
-            // Move to next part with code carry-over
-            const currentCode = code
-            const nextPart = selectedPart + 1
-            
-            // Save current code and pre-fill next part with current code
-            setPartCodes(prev => ({
-              ...prev,
-              [selectedPart]: currentCode,
-              [nextPart]: currentCode // Carry over code to the next part
-            }))
-            
-            alert(`✓ Part ${selectedPart + 1} submitted! Moving to Part ${nextPart + 1}...`)
-            
-            // Move to next part
+            const nextPart = submittedPart + 1
+            setPartCodes(prev => carryPracticeCodeForward(prev, submittedPart, submittedCode))
+            alert(`Part ${submittedPart + 1} accepted! Moving to Part ${nextPart + 1}...`)
             setSelectedPart(nextPart)
           }
-        } else {
-        alert('Code submitted successfully!')
-        }
-      } else {
-        if (isMultiPart && parts.length > 0) {
-          alert(`Part ${selectedPart + 1} submission completed. Check the results for details.`)
-      } else {
-        alert('Submission completed. Check the results for details.')
         }
       }
     } catch (err) {
-      console.error('Submit failed:', err)
-      setError('Submission failed: ' + err.message)
+      if (!practiceAction.isCurrent(action, practiceContextRef.current)) return
+      setSubmitState({
+        status: 'error',
+        verdict: '',
+        message: '',
+        details: null,
+        error: err?.message ? `Submission failed: ${err.message}` : 'Submission failed.',
+        stale: false,
+        contextKey,
+        snapshot: { code: submittedCode, language: submittedLanguage }
+      })
     } finally {
-      setIsSubmittingCode(false)
+      if (practiceAction.release(action)) setIsSubmittingCode(false)
     }
   }
 
   const runCode = async () => {
-    if (!selectedProblem) return
+    if (!canExecutePractice) return
+    const action = practiceAction.start(executionContext)
+    if (!action) return
+    const { contextKey, controller } = action
+
+    const runCodeSnapshot = code
+    const runLanguageSnapshot = selectedLanguage
+    const runInputSnapshot = currentEffectiveInput
 
     setIsRunning(true)
-    setResult(null)
     setError(null)
+    setRunState({
+      status: 'running',
+      stdout: '',
+      stderr: '',
+      error: '',
+      stale: false,
+      contextKey,
+      snapshot: { code: runCodeSnapshot, language: runLanguageSnapshot, input: runInputSnapshot }
+    })
 
     try {
-      const files = {}
-      const fileName = getFileNameForLanguage(selectedLanguage)
-      files[fileName] = code
-
-      console.log('Running code:', {
-        language: selectedLanguage,
-        files: files
+      const payload = buildPracticeRunPayload({
+        language: runLanguageSnapshot,
+        files: practiceFilesForCode(runLanguageSnapshot, runCodeSnapshot),
+        input: runInputSnapshot
       })
 
-      const response = await fetch('/api/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          language: selectedLanguage,
-          files: files,
-          input: '' // Empty input for now - can be extended later
-        })
+      const res = await executePracticeRequest({
+        url: '/api/run',
+        payload,
+        timeoutMs: PRACTICE_RUN_TIMEOUT_MS,
+        signal: controller.signal
       })
 
-      console.log('Response status:', response.status)
-      console.log('Response ok:', response.ok)
-
-      if (!response.ok) {
-        // For HTTP errors, try to get error message from response
-        let errorMsg = 'Code execution failed'
-        
-        // Clone the response so we can read it multiple times if needed
-        const responseClone = response.clone()
-        const responseText = await responseClone.text()
-        console.error('HTTP Error Response:', response.status, responseText)
-        
-        try {
-          const errorData = JSON.parse(responseText)
-          console.error('Parsed error data:', errorData)
-          if (errorData.error) {
-            errorMsg = errorData.error
-          } else if (errorData.message) {
-            errorMsg = errorData.message
-          } else {
-            errorMsg = responseText || `HTTP ${response.status} error`
-          }
-        } catch {
-          // If response is not JSON, use the raw text or status
-          errorMsg = responseText || `HTTP ${response.status}: ${response.statusText}`
-        }
-        // Show error in result, not in error state
-        setResult({
-          result: '',
-          error: errorMsg,
-          compile_log: ''
-        })
-        setError(null)
+      if (!practiceAction.isCurrent(action, practiceContextRef.current)) {
         return
       }
 
-      const data = await response.json()
-      console.log('Response data:', data)
-      console.log('result.result:', data.result)
-      console.log('result.error:', data.error)
-      console.log('result type:', typeof data.result)
-      console.log('result length:', data.result ? data.result.length : 0)
-
-      // Validate response structure
-      if (!data || typeof data !== 'object') {
-        setResult({
-          result: '',
-          error: 'Invalid response from server',
-          compile_log: ''
+      if (!res.ok && res.error) {
+        setRunState({
+          status: 'error',
+          stdout: '',
+          stderr: '',
+          error: res.error,
+          stale: false,
+          contextKey,
+          snapshot: { code: runCodeSnapshot, language: runLanguageSnapshot, input: runInputSnapshot }
         })
-        setError(null)
         return
       }
 
-      // The /api/run endpoint returns {result: stdout, error: stderr}
-      // Always set result - even if empty, so we can see what's happening
-      const resultData = {
-        result: data.result || '',
-        error: data.error || '',
-        compile_log: '' // No compile log from /api/run
-      }
-      
-      console.log('Setting result:', resultData)
-      setResult(resultData)
-      // Clear any previous HTTP errors from the console
-      setError(null)
+      const parsed = parseRunResponse(res.status, res.ok, res.rawText)
+      setRunState({
+        status: parsed.ok ? 'done' : 'error',
+        stdout: parsed.stdout,
+        stderr: parsed.stderr,
+        error: parsed.error,
+        stale: false,
+        contextKey,
+        snapshot: { code: runCodeSnapshot, language: runLanguageSnapshot, input: runInputSnapshot }
+      })
     } catch (err) {
-      console.error('Error running code:', err)
-      // Don't set error state - only show code execution errors in result
-      // For network errors, show a simple message
-      const errorMsg = err.message.includes('fetch') || err.message.includes('network') 
-        ? 'Network error. Please check your connection and try again.'
-        : 'Code execution failed. Please check your code and try again.'
-      setResult({
-        result: '',
-        error: errorMsg,
-        compile_log: ''
+      if (!practiceAction.isCurrent(action, practiceContextRef.current)) return
+      setRunState({
+        status: 'error',
+        stdout: '',
+        stderr: '',
+        error: err?.message ? `Code execution failed: ${err.message}` : 'Code execution failed.',
+        stale: false,
+        contextKey,
+        snapshot: { code: runCodeSnapshot, language: runLanguageSnapshot, input: runInputSnapshot }
       })
-      setError(null) // Clear error state so it doesn't show in console
     } finally {
-      setIsRunning(false)
+      if (practiceAction.release(action)) setIsRunning(false)
     }
   }
 
   const retryFetchProblems = () => {
-    setIsLoadingProblems(true)
-    setError(null)
-    setRetryCount(0)
-    const fetchProblems = async (retryCount = 0) => {
-      try {
-        const response = await fetch('/api/problems')
-        if (!response.ok) throw new Error('Failed to fetch problems')
-        const data = await response.json()
-        setProblems(data)
-        setError(null)
-      } catch (err) {
-        console.error('Error fetching problems:', err)
-        if (retryCount < 3) {
-          setTimeout(() => fetchProblems(retryCount + 1), 1000 * (retryCount + 1))
-        } else {
-          setError('Failed to load problems. Please check if the backend is running.')
-        }
-      } finally {
-        setIsLoadingProblems(false)
-      }
-    }
-    fetchProblems()
+    loadProblems()
   }
 
   // Navigate to homepage (clear selection and reset state)
   const goToHomepage = () => {
     setSelectedProblem(null)
     setCode('')
-    setResult(null)
     setError(null)
-    setJupyterCells([{ id: 1, code: '', output: '', isRunning: false, hasExecuted: false }])
     setIsJupyterMode(false)
     setIsFullscreen(false)
-    window.history.pushState({}, '', window.location.pathname)
-    // Scroll to top
+    setShowCreateProblem(false)
+    setShowAgent(false)
+    navigateTo({ view: 'home', problemId: null, interviewIntent: null })
     window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  if (route.view === 'home') {
+    return (
+      <HomePage
+        theme={theme}
+        isDarkMode={isDarkMode}
+        onToggleTheme={toggleDarkMode}
+      />
+    )
   }
 
   // Interview mode takes over the whole window: the practice UI is not shown, so a
   // candidate cannot wander into the problem list or the generic AI routes mid-round.
   if (isInterviewMode) {
+    const handleExitInterview = () => {
+      if (confirmExitInterview(activeInterviewRoundRef.current, window.confirm.bind(window))) goToHomepage()
+    }
     return (
       <div style={{
         minHeight: '100vh',
@@ -4657,7 +4250,8 @@ function AppContent() {
         }}>
           <span style={{ fontWeight: '600', fontSize: '15px' }}>CeesarCode Interview Mode</span>
           <button
-            onClick={() => setIsInterviewMode(false)}
+            type="button"
+            onClick={handleExitInterview}
             style={{
               backgroundColor: theme.surface,
               color: theme.text,
@@ -4671,7 +4265,11 @@ function AppContent() {
             Exit Interview Mode
           </button>
         </header>
-        <InterviewSession isDarkMode={isDarkMode} />
+        <InterviewSession
+          isDarkMode={isDarkMode}
+          initialIntent={route.interviewIntent || 'start'}
+          onActiveRoundChange={handleActiveRoundChange}
+        />
       </div>
     )
   }
@@ -4683,29 +4281,44 @@ function AppContent() {
       color: theme.text,
       fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
     }}>
-      <header style={{
-        height: '64px',
+      <header className="cq-practice-topbar" style={{
         backgroundColor: theme.background,
         borderBottom: `1px solid ${theme.border}`,
-        padding: '0 24px',
+        padding: '6px 16px',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'space-between',
-        gap: '16px',
-        position: 'sticky',
-        top: 0,
+        gap: '8px 16px',
         zIndex: 1000,
         boxShadow: '0 1px 3px 0 rgba(0, 0, 0, 0.1)'
       }}>
         <div style={{
           display: 'flex',
           alignItems: 'center',
-          gap: '16px',
+          gap: '12px',
           flexShrink: 0
         }}>
           <CeesarCodeLogo theme={theme} onClick={goToHomepage} />
           <button
-            onClick={() => setShowCreateProblem(true)}
+            type="button"
+            onClick={goToHomepage}
+            style={{
+              backgroundColor: theme.surface,
+              color: theme.text,
+              border: `1px solid ${theme.border}`,
+              borderRadius: '8px',
+              padding: '8px 12px',
+              fontSize: '13px',
+              cursor: 'pointer',
+              fontWeight: '500',
+              whiteSpace: 'nowrap'
+            }}
+          >
+            Home
+          </button>
+          <button
+            type="button"
+            onClick={() => navigateTo({ view: 'interview', problemId: null, interviewIntent: 'start' })}
             style={{
               backgroundColor: theme.primary,
               color: '#FFFFFF',
@@ -4714,79 +4327,128 @@ function AppContent() {
               padding: '8px 16px',
               fontSize: '13px',
               cursor: 'pointer',
-              fontWeight: '500',
-              whiteSpace: 'nowrap',
-              transition: 'all 0.2s ease',
-              boxShadow: '0 2px 4px 0 rgba(37, 99, 235, 0.2)',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px'
-            }}
-            onMouseEnter={(e) => {
-              e.currentTarget.style.backgroundColor = theme.accent
-              e.currentTarget.style.transform = 'translateY(-1px)'
-              e.currentTarget.style.boxShadow = '0 4px 8px 0 rgba(37, 99, 235, 0.3)'
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.backgroundColor = theme.primary
-              e.currentTarget.style.transform = 'translateY(0)'
-              e.currentTarget.style.boxShadow = '0 2px 4px 0 rgba(37, 99, 235, 0.2)'
-            }}
-          >
-            <IconPlus size={16} />
-            <span>Create Problem</span>
-          </button>
-          <button
-            onClick={() => setIsInterviewMode(true)}
-            style={{
-              backgroundColor: theme.surface,
-              color: theme.text,
-              border: `1px solid ${theme.border}`,
-              borderRadius: '8px',
-              padding: '8px 16px',
-              fontSize: '13px',
-              cursor: 'pointer',
-              fontWeight: '500',
+              fontWeight: '600',
               whiteSpace: 'nowrap'
             }}
           >
             Interview Mode
           </button>
-          <button
-            onClick={() => setShowAgent(true)}
-            style={{
-              background: 'linear-gradient(135deg, #8B5CF6 0%, #6D28D9 100%)',
-              color: '#FFFFFF',
-              border: 'none',
-              borderRadius: '8px',
-              padding: '8px 16px',
-              fontSize: '13px',
-              cursor: 'pointer',
-              fontWeight: '500',
-              whiteSpace: 'nowrap',
-              transition: 'all 0.2s ease',
-              boxShadow: '0 2px 4px 0 rgba(139, 92, 246, 0.3)',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px'
-            }}
-            onMouseEnter={(e) => {
-              e.currentTarget.style.transform = 'translateY(-1px)'
-              e.currentTarget.style.boxShadow = '0 4px 8px 0 rgba(139, 92, 246, 0.4)'
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.transform = 'translateY(0)'
-              e.currentTarget.style.boxShadow = '0 2px 4px 0 rgba(139, 92, 246, 0.3)'
-            }}
-          >
-            <IconRobot size={16} />
-            <span>AI Agent</span>
-          </button>
-  </div>
+          {interviewerAuthorized && (
+            <div style={{ position: 'relative' }}>
+              <button
+                type="button"
+                aria-expanded={showAuthoringTools}
+                onClick={() => setShowAuthoringTools((prev) => !prev)}
+                style={{
+                  backgroundColor: theme.surface,
+                  color: theme.textSecondary,
+                  border: `1px solid ${theme.border}`,
+                  borderRadius: '8px',
+                  padding: '8px 12px',
+                  fontSize: '13px',
+                  cursor: 'pointer',
+                  fontWeight: '500',
+                  whiteSpace: 'nowrap'
+                }}
+              >
+                Authoring tools
+              </button>
+              {showAuthoringTools && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: 'calc(100% + 6px)',
+                    left: 0,
+                    minWidth: '220px',
+                    backgroundColor: theme.background,
+                    border: `1px solid ${theme.border}`,
+                    borderRadius: '8px',
+                    boxShadow: theme.shadowLg,
+                    padding: '6px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '4px',
+                    zIndex: 1100
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAuthoringTools(false)
+                      setShowCreateProblem(true)
+                    }}
+                    style={{
+                      backgroundColor: 'transparent',
+                      color: theme.text,
+                      border: 'none',
+                      borderRadius: '6px',
+                      padding: '8px 10px',
+                      fontSize: '13px',
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px'
+                    }}
+                  >
+                    <IconPlus size={14} />
+                    <span>Create Problem</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAuthoringTools(false)
+                      setShowAgent(true)
+                    }}
+                    style={{
+                      backgroundColor: 'transparent',
+                      color: theme.text,
+                      border: 'none',
+                      borderRadius: '6px',
+                      padding: '8px 10px',
+                      fontSize: '13px',
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px'
+                    }}
+                  >
+                    <IconRobot size={14} />
+                    <span>AI Agent (legacy generator)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAuthoringTools(false)
+                      setIsAuthoringMode((prev) => !prev)
+                    }}
+                    style={{
+                      backgroundColor: 'transparent',
+                      color: theme.text,
+                      border: 'none',
+                      borderRadius: '6px',
+                      padding: '8px 10px',
+                      fontSize: '13px',
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px'
+                    }}
+                  >
+                    <IconTrash size={14} />
+                    <span>{isAuthoringMode ? 'Exit Manage Problems' : 'Manage Problems (legacy)'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexShrink: 0 }}>
           <span style={{ fontSize: '12px', color: theme.textSecondary, whiteSpace: 'nowrap', display: 'flex', alignItems: 'center' }}>
-            <span style={{ 
+            <span style={{
               display: 'inline-block',
               width: '8px',
               height: '8px',
@@ -4797,59 +4459,6 @@ function AppContent() {
             }} />
             {isBackendConnected ? 'Connected' : 'Disconnected'}
           </span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-            <button
-              onClick={() => window.history.back()}
-              style={{
-                backgroundColor: theme.surface,
-                border: `1px solid ${theme.border}`,
-                borderRadius: '4px',
-                padding: '6px 10px',
-                color: theme.text,
-                cursor: 'pointer',
-                fontSize: '12px',
-                display: 'flex',
-                alignItems: 'center'
-              }}
-              title="Go back"
-            >
-              <IconArrowLeft size={14} /> Back
-            </button>
-            <button
-              onClick={() => window.history.forward()}
-              style={{
-                backgroundColor: theme.surface,
-                border: `1px solid ${theme.border}`,
-                borderRadius: '4px',
-                padding: '6px 10px',
-                color: theme.text,
-                cursor: 'pointer',
-                fontSize: '12px',
-                display: 'flex',
-                alignItems: 'center'
-              }}
-              title="Go forward"
-            >
-              Forward <IconArrowRight size={14} />
-            </button>
-            <button
-              onClick={() => window.location.reload()}
-              style={{
-                backgroundColor: theme.surface,
-                border: `1px solid ${theme.border}`,
-                borderRadius: '4px',
-                padding: '6px 10px',
-                color: theme.text,
-                cursor: 'pointer',
-                fontSize: '12px',
-                display: 'flex',
-                alignItems: 'center'
-              }}
-              title="Refresh page"
-            >
-              <IconRefresh size={14} /><span style={{ marginLeft: '4px' }}>Refresh</span>
-            </button>
-          </div>
           <button
             onClick={() => setIsAgentPanelOpen(!isAgentPanelOpen)}
             style={{
@@ -4868,7 +4477,7 @@ function AppContent() {
             title="AI Pair Programming & System Design"
           >
             <IconUsers size={16} />
-            <span style={{ marginLeft: '6px' }}>Pair Programming</span>
+            <span style={{ marginLeft: '6px' }}>{isDesignPractice ? 'Design assistant' : 'Pair Programming'}</span>
             <span style={{
               backgroundColor: isAgentPanelOpen ? 'rgba(255,255,255,0.2)' : theme.primary,
               color: '#fff',
@@ -5331,17 +4940,7 @@ function AppContent() {
                       console.log('Problem created:', result)
 
                       // Refresh problems list
-                      const fetchProblems = async () => {
-                        try {
-                          const response = await fetch('/api/problems')
-                          if (!response.ok) throw new Error('Failed to fetch problems')
-                          const data = await response.json()
-                          setProblems(data)
-                        } catch (err) {
-                          console.error('Error fetching problems:', err)
-                        }
-                      }
-                      fetchProblems()
+                      loadProblems()
 
                       // Reset form
                       setShowCreateProblem(false)
@@ -6023,15 +5622,36 @@ function AppContent() {
         </div>
       )}
 
-      <div style={{
-        display: 'flex',
-        height: 'calc(100vh - 56px)',
-        overflow: 'hidden',
-        position: 'relative'
-      }}>
+      {!route.problemId ? (
+        <PracticeCatalog
+          theme={theme}
+          problems={problems}
+          status={catalogStatus}
+          errorMessage={catalogError}
+          searchQuery={searchQuery}
+          sortOrder={catalogSortOrder}
+          problemType={catalogProblemType}
+          titleRef={practiceTitleRef}
+          onSearchChange={setSearchQuery}
+          onSortChange={setCatalogSortOrder}
+          onProblemTypeChange={setCatalogProblemType}
+          onRetry={loadProblems}
+          showAuthoringControls={interviewerAuthorized}
+          isAuthoringMode={isAuthoringMode}
+          onToggleAuthoringMode={() => setIsAuthoringMode((prev) => !prev)}
+          onDeleteProblem={(problemId, title) => {
+            if (window.confirm(`Are you sure you want to delete "${title}"?`)) {
+              deleteProblem(problemId)
+            }
+          }}
+          onClearAll={handleClearAllProblems}
+          onCleanAI={handleCleanAIProblems}
+        />
+      ) : (
+      <div className="cq-practice-workspace">
         {!sidebarCollapsed && (
           <>
-        <aside style={{
+        <aside id="practice-problem-list" aria-label="Problem list" className="cq-practice-switcher" style={{
               width: `${sidebarWidth}px`,
               backgroundColor: theme.background,
           borderRight: `1px solid ${theme.border}`,
@@ -6094,42 +5714,10 @@ function AppContent() {
                   >
                     <IconChevronLeft size={16} />
                   </button>
+              {interviewerAuthorized && isAuthoringMode && (
               <div style={{ display: 'flex', gap: '8px' }}>
                 <button
-                  onClick={async () => {
-                    if (!window.confirm('This will remove ALL questions, including default and sample questions. Are you sure?')) {
-                      return
-                    }
-                    
-                    setIsLoadingProblems(true)
-                    try {
-                      const response = await fetch('/api/problems/clear', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' }
-                      })
-                      
-                      if (!response.ok) {
-                        const errorText = await response.text()
-                        throw new Error(`HTTP ${response.status}: ${errorText || 'Failed to clear all problems'}`)
-                      }
-                      
-                      const result = await response.json()
-                      alert(result.message || `Cleared ${result.count || 0} problems`)
-                      
-                      // Refresh the problems list (should be empty now)
-                      const refreshResponse = await fetch('/api/problems')
-                      if (refreshResponse.ok) {
-                        const data = await refreshResponse.json()
-                      setProblems(data || [])
-                        setSelectedProblem(null)
-                      }
-                    } catch (err) {
-                      console.error('Error clearing all problems:', err)
-                      alert('Failed to clear all problems: ' + (err.message || 'Unknown error'))
-                    } finally {
-                      setIsLoadingProblems(false)
-                    }
-                  }}
+                  onClick={handleClearAllProblems}
                   style={{
                     backgroundColor: theme.error,
                     color: '#FFFFFF',
@@ -6143,55 +5731,11 @@ function AppContent() {
                     display: 'flex',
                     alignItems: 'center'
                   }}
-                  onMouseEnter={(e) => e.target.style.opacity = '0.9'}
-                  onMouseLeave={(e) => e.target.style.opacity = '1'}
                 >
                   <IconTrash size={14} /><span style={{ marginLeft: '4px' }}>Clear All</span>
                 </button>
                 <button
-                  onClick={async () => {
-                    if (isLoadingProblems) return // Prevent multiple clicks
-                    if (!window.confirm('This will remove all AI-generated problems. Are you sure?')) {
-                      return
-                    }
-                    
-                    setIsLoadingProblems(true)
-                    try {
-                      const response = await fetch('/api/agent/clean', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' }
-                      })
-                      
-                      if (!response.ok) {
-                        const errorText = await response.text()
-                        throw new Error(`HTTP ${response.status}: ${errorText || 'Failed to clean AI problems'}`)
-                      }
-                      
-                      const result = await response.json()
-                      alert(result.message || `Cleaned ${result.count || 0} AI-generated problems`)
-                      
-                      // Refresh the problems list
-                      const refreshResponse = await fetch('/api/problems')
-                      if (refreshResponse.ok) {
-                        const data = await refreshResponse.json()
-                        setProblems(data || [])
-                        // Clear selected problem if it was AI-generated and was deleted
-                        if (selectedProblem) {
-                          const stillExists = data.some(p => (p.ID || p.id) === (selectedProblem.ID || selectedProblem.id))
-                          if (!stillExists) {
-                            setSelectedProblem(null)
-                            setResult(null)
-                            setError(null)
-                          }
-                        }
-                      }
-                    } catch (err) {
-                      console.error('Error cleaning AI problems:', err)
-                      alert('Failed to clean AI problems: ' + (err.message || 'Unknown error'))
-                    } finally {
-                      setIsLoadingProblems(false)
-                    }
-                  }}
+                  onClick={handleCleanAIProblems}
                   disabled={isLoadingProblems}
                   style={{
                     backgroundColor: theme.error,
@@ -6207,20 +5751,11 @@ function AppContent() {
                     alignItems: 'center',
                     opacity: isLoadingProblems ? 0.6 : 1
                   }}
-                  onMouseEnter={(e) => {
-                    if (!isLoadingProblems) {
-                      e.target.style.opacity = '0.9'
-                    }
-                  }}
-                  onMouseLeave={(e) => {
-                    if (!isLoadingProblems) {
-                      e.target.style.opacity = '1'
-                    }
-                  }}
                 >
                   <IconSparkles size={14} /><span style={{ marginLeft: '4px' }}>Clean AI</span>
                 </button>
               </div>
+              )}
             </div>
             
             {/* Search and Sort Controls */}
@@ -6292,8 +5827,9 @@ function AppContent() {
                 alignItems: 'center'
               }}>
                 <select
-                  value={sortField}
-                  onChange={(e) => setSortField(e.target.value)}
+                  aria-label="Sort problems by title"
+                  value={catalogSortOrder}
+                  onChange={(e) => setCatalogSortOrder(e.target.value)}
                   style={{
                     flex: 1,
                     padding: '6px 8px',
@@ -6306,41 +5842,16 @@ function AppContent() {
                     outline: 'none'
                   }}
                 >
-                  <option value="none">Sort by...</option>
-                  <option value="name">Name</option>
-                  <option value="type">Type</option>
+                  <option value="title-asc">Title (A-Z)</option>
+                  <option value="title-desc">Title (Z-A)</option>
+                  <option value="default">Default order</option>
                 </select>
                 
-                {sortField !== 'none' && (
-                  <button
-                    onClick={() => setSortDirection(prev => prev === 'asc' ? 'desc' : 'asc')}
-                    style={{
-                      padding: '6px 10px',
-                      border: `1px solid ${theme.border}`,
-                      borderRadius: '6px',
-                      backgroundColor: theme.surface,
-                      color: theme.text,
-                      fontSize: '12px',
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                      transition: 'all 0.2s ease'
-                    }}
-                    onMouseEnter={(e) => e.target.style.backgroundColor = theme.border}
-                    onMouseLeave={(e) => e.target.style.backgroundColor = theme.surface}
-                    title={sortDirection === 'asc' ? 'Ascending (A-Z)' : 'Descending (Z-A)'}
-                  >
-                    {sortDirection === 'asc' ? '↑ A-Z' : '↓ Z-A'}
-                  </button>
-                )}
-                
-                {(searchQuery || sortField !== 'none') && (
+                {(searchQuery || catalogSortOrder !== 'title-asc') && (
                   <button
                     onClick={() => {
                       setSearchQuery('')
-                      setSortField('none')
-                      setSortDirection('asc')
+                      setCatalogSortOrder('title-asc')
                     }}
                     style={{
                       padding: '6px 8px',
@@ -6352,14 +5863,6 @@ function AppContent() {
                       cursor: 'pointer',
                       transition: 'all 0.2s ease'
                     }}
-                    onMouseEnter={(e) => {
-                      e.target.style.backgroundColor = theme.surface
-                      e.target.style.color = theme.text
-                    }}
-                    onMouseLeave={(e) => {
-                      e.target.style.backgroundColor = 'transparent'
-                      e.target.style.color = theme.textSecondary
-                    }}
                     title="Clear all filters"
                   >
                     Reset
@@ -6368,25 +5871,44 @@ function AppContent() {
               </div>
               
               {/* Results count */}
-              {(searchQuery || sortField !== 'none') && (
-                <div style={{
-                  fontSize: '11px',
-                  color: theme.textSecondary,
-                  paddingLeft: '4px'
-                }}>
-                  {filteredAndSortedProblems.length} of {problems.length} problems
-                  {searchQuery && ` matching "${searchQuery}"`}
-                  {sortField !== 'none' && ` • Sorted by ${sortField}`}
-                </div>
-              )}
+              <div style={{
+                fontSize: '11px',
+                color: theme.textSecondary,
+                paddingLeft: '4px'
+              }}>
+                {filteredAndSortedProblems.length} {filteredAndSortedProblems.length === 1 ? 'problem' : 'problems'}
+                {searchQuery && ` matching "${searchQuery}"`}
+              </div>
             </div>
             
-            {isLoadingProblems ? (
+            {catalogStatus === 'loading' ? (
               <div style={{ textAlign: 'center', padding: '20px' }}>
                 <LoadingSpinner theme={theme} />
                 <p style={{ margin: '12px 0 0 0', color: theme.textSecondary }}>
                   Loading problems...
                 </p>
+              </div>
+            ) : catalogStatus === 'error' ? (
+              <div style={{ textAlign: 'center', padding: '24px 16px', color: theme.textSecondary }}>
+                <p style={{ margin: '0 0 12px 0', fontSize: '13px', color: theme.error }}>
+                  {catalogError || 'Failed to load problems.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={loadProblems}
+                  style={{
+                    padding: '6px 14px',
+                    backgroundColor: theme.primary,
+                    color: '#FFFFFF',
+                    border: 'none',
+                    borderRadius: '6px',
+                    cursor: 'pointer',
+                    fontSize: '12px',
+                    fontWeight: '600'
+                  }}
+                >
+                  Retry
+                </button>
               </div>
             ) : filteredAndSortedProblems.length === 0 ? (
               <div style={{ 
@@ -6417,13 +5939,11 @@ function AppContent() {
                     </button>
                   </>
                 ) : (
-                  <>
-                    <div style={{ marginBottom: '12px', color: theme.textSecondary }}><IconFileText size={40} /></div>
-                    <p style={{ margin: 0, fontSize: '14px' }}>
-                      No problems available
-                    </p>
-                  </>
+                  <p style={{ margin: 0, fontSize: '14px' }}>
+                    {catalogProblemType === 'all' ? 'No problems available' : 'No problems of this type'}
+                  </p>
                 )}
+                {catalogProblemType !== 'all' && <a href="#practice" style={{ color: theme.text }}>Change type in the library</a>}
               </div>
             ) : (
               <div>
@@ -6471,13 +5991,6 @@ function AppContent() {
                           e.currentTarget.style.boxShadow = '0 1px 3px rgba(0,0,0,0.1)'
                         }
                       }}
-                      onClick={() => {
-                        setSelectedProblem(problem)
-                        setResult(null)
-                        setError(null)
-                        setJupyterCells([{ id: 1, code: '', output: '', isRunning: false, hasExecuted: false }])
-                        window.history.pushState({ problemId: problemID }, '', `#problem=${encodeURIComponent(problemID)}`)
-                      }}
                     >
                       <div style={{ 
                         display: 'flex',
@@ -6485,14 +5998,13 @@ function AppContent() {
                         gap: '8px',
                         marginBottom: '6px'
                       }}>
-                        <div style={{ 
-                          fontWeight: '600',
-                          fontSize: '15px',
-                          lineHeight: '1.4',
-                          flex: 1
-                        }}>
+                        <a
+                          href={getProblemHref(problemID)}
+                          aria-current={route.problemId === problemID ? 'page' : undefined}
+                          style={{ color: 'inherit', fontWeight: 600, fontSize: '15px', lineHeight: 1.4, flex: 1 }}
+                        >
                           {problemTitle}
-                        </div>
+                        </a>
                         <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
                         {problemType === 'system_design' && (
                           <span style={{
@@ -6531,6 +6043,7 @@ function AppContent() {
                             </span>
                           )}
                         </div>
+                        {interviewerAuthorized && isAuthoringMode && (
                         <button
                           onClick={(e) => {
                             e.stopPropagation()
@@ -6565,6 +6078,7 @@ function AppContent() {
                         >
                           <IconTrash size={14} />
                         </button>
+                        )}
                       </div>
                       <div style={{
                         fontSize: '12px',
@@ -6585,7 +6099,7 @@ function AppContent() {
                           borderRadius: '12px',
                           fontSize: '11px'
                       }}>
-                          {problemLanguages.length || 0} {problemLanguages.length === 1 ? 'language' : 'languages'}
+                          {isSystemDesignProblem(problem) ? 'Ungraded canvas' : `${problemLanguages.length} ${problemLanguages.length === 1 ? 'language' : 'languages'}`}
                         </span>
                       </div>
                     </div>
@@ -6596,6 +6110,7 @@ function AppContent() {
           </div>
         </aside>
             <div
+              className="cq-practice-splitter"
               onMouseDown={(e) => {
                 e.preventDefault()
                 setIsResizing(true)
@@ -6641,11 +6156,25 @@ function AppContent() {
             </div>
           )}
 
-          {isLoadingProblem ? (
+          {problemLoadId !== route.problemId || problemLoadStatus === 'loading' ? (
             <div style={{ textAlign: 'center', padding: '40px' }}>
               <LoadingSpinner theme={theme} />
               <p style={{ margin: '12px 0 0 0', color: theme.textSecondary }}>Loading problem...</p>
             </div>
+          ) : problemLoadStatus === 'not-found' ? (
+            <PracticeProblemState
+              theme={theme}
+              status="not-found"
+              problemId={route.problemId}
+            />
+          ) : problemLoadStatus === 'error' ? (
+            <PracticeProblemState
+              theme={theme}
+              status="error"
+              problemId={route.problemId}
+              errorMessage={problemLoadError}
+              onRetry={() => setProblemRetryNonce((prev) => prev + 1)}
+            />
           ) : selectedProblem ? (
             <div style={{
               display: 'flex',
@@ -6654,8 +6183,14 @@ function AppContent() {
               minHeight: 0,
               overflow: 'hidden'
             }}>
-              {/* Header */}
-              <div style={{
+              {isDraftProblem(selectedProblem) && (
+                <PracticeProblemState
+                  theme={theme}
+                  status="draft-notice"
+                  problemId={selectedProblem.ID || selectedProblem.id}
+                />
+              )}
+              <div className="cq-practice-detail-header" style={{
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
@@ -6664,18 +6199,28 @@ function AppContent() {
                 borderBottom: `1px solid ${theme.border}`,
                 flexShrink: 0
               }}>
-                <h2 style={{
-                  margin: '0',
-                  color: theme.text,
-                  fontSize: '18px',
-                  fontWeight: '600',
-                  letterSpacing: '-0.3px',
-                  lineHeight: '1.4'
-                }}>
-                  {selectedProblem.Title}
-                </h2>
-                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <div>
+                  <div className="cq-practice-detail-kicker" style={{ color: theme.textSecondary }}>
+                    {isDesignPractice ? 'System Design / Ungraded' : isDraftProblem(selectedProblem) ? 'Draft / Ungraded' : 'Coding practice'}
+                  </div>
+                  <h1 ref={practiceTitleRef} tabIndex={-1} className="cq-practice-detail-title">
+                    {getProblemTitle(selectedProblem)}
+                  </h1>
+                </div>
+                <div className="cq-practice-detail-actions">
                   <button
+                    type="button"
+                    className="cq-practice-switcher"
+                    aria-expanded={!sidebarCollapsed}
+                    aria-controls={sidebarCollapsed ? undefined : 'practice-problem-list'}
+                    onClick={toggleSidebar}
+                    style={{ color: theme.text, backgroundColor: theme.surface, border: `1px solid ${theme.border}` }}
+                  >
+                    {sidebarCollapsed ? 'Show problem list' : 'Hide problem list'}
+                  </button>
+                  {canRunOrSubmitProblem(selectedProblem) && (
+                  <button
+                    type="button"
                     onClick={() => setIsJupyterMode(!isJupyterMode)}
                     style={{
                       backgroundColor: isJupyterMode ? theme.primary : theme.surface,
@@ -6687,101 +6232,40 @@ function AppContent() {
                       cursor: 'pointer'
                     }}
                   >
-                    {isJupyterMode ? <><IconMonitor size={14} /><span style={{ marginLeft: '4px' }}>IDE Mode</span></> : <><IconBook size={14} /><span style={{ marginLeft: '4px' }}>Jupyter Mode</span></>}
+                    {isJupyterMode ? 'Code editor' : 'Notebook'}
                   </button>
-                  <button
-                    onClick={() => {
-                      setSelectedProblem(null)
-                      setResult(null)
-                      setError(null)
-                      setJupyterCells([{ id: 1, code: '', output: '', isRunning: false, hasExecuted: false }])
-                      window.history.pushState({ page: 'home' }, '', '/')
-                    }}
+                  )}
+                  <a
+                    href="#practice"
                     style={{
                       backgroundColor: theme.surface,
                       border: `1px solid ${theme.border}`,
                       borderRadius: '4px',
                       padding: '4px 10px',
                       color: theme.text,
-                      cursor: 'pointer',
-                      fontSize: '11px'
+                      textDecoration: 'none',
+                      fontSize: '11px',
+                      display: 'inline-flex',
+                      alignItems: 'center'
                     }}
                   >
-                    <IconArrowLeft size={14} /><span style={{ marginLeft: '4px' }}>Back</span>
-                  </button>
+                    <IconArrowLeft size={14} /><span style={{ marginLeft: '4px' }}>Browse problems</span>
+                  </a>
                 </div>
               </div>
 
-              {/* Main Content: Side-by-Side Layout */}
-              <div data-panes-container style={{
-                display: 'flex',
-                flex: 1,
-                overflow: 'hidden',
-                minHeight: 0
-              }}>
-                {/* Left Panel: Problem Statement */}
-              <div style={{
-                  width: `${leftPaneWidth}%`,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  borderRight: `1px solid ${theme.border}`,
-                  backgroundColor: theme.background,
-                  overflow: 'hidden',
-                  minWidth: '200px',
-                  maxWidth: '75%'
-              }}>
-                <div
-                  ref={problemHeaderRef}
-                  style={{
-                    padding: '8px 16px',
-                    paddingLeft: sidebarCollapsed ? '32px' : '16px',
-                    borderBottom: `1px solid ${theme.border}`,
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                    flexShrink: 0,
-                    position: 'relative'
-                }}>
-                  {sidebarCollapsed && (
-                    <button
-                      onClick={toggleSidebar}
-                      style={{
-                        position: 'absolute',
-                        left: 0,
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        backgroundColor: theme.primary,
-                        color: '#FFFFFF',
-                        border: 'none',
-                        borderTopRightRadius: '6px',
-                        borderBottomRightRadius: '6px',
-                        padding: '4px 6px',
-                        cursor: 'pointer',
-                        zIndex: 10,
-                        boxShadow: '2px 0 8px rgba(0,0,0,0.15)',
-                        transition: 'all 0.2s ease',
-                        fontSize: '11px',
-                        lineHeight: 1,
-                        height: '24px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center'
-                      }}
-                      onMouseEnter={(e) => e.target.style.opacity = '0.9'}
-                      onMouseLeave={(e) => e.target.style.opacity = '1'}
-                    >
-                      <IconPlay size={14} />
-                    </button>
-                  )}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flex: 1 }}>
-                  <h4 style={{
+              <div data-panes-container className="cq-practice-panes" style={{ '--cq-prompt-width': `${leftPaneWidth}%` }}>
+              <section aria-labelledby="practice-statement-heading" className="cq-practice-prompt" style={{ backgroundColor: theme.background }}>
+                <div style={{ padding: '12px 20px', borderBottom: `1px solid ${theme.border}`, flexShrink: 0 }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '12px' }}>
+                  <h2 id="practice-statement-heading" style={{
                     margin: 0,
                     color: theme.text,
                         fontSize: '13px',
                     fontWeight: '600'
                   }}>
-                    Problem Statement
-                  </h4>
+                    {isDesignPractice ? 'Design brief' : 'Problem statement'}
+                  </h2>
                     {(selectedProblem.IsMultiPart || selectedProblem.isMultiPart) && (selectedProblem.Parts || selectedProblem.parts) && (selectedProblem.Parts || selectedProblem.parts).length > 0 && (() => {
                       const parts = selectedProblem.Parts || selectedProblem.parts || []
                       const totalParts = parts.length + 1
@@ -6895,42 +6379,22 @@ function AppContent() {
                     })()}
                   </div>
                 </div>
-                  <div style={{
-                    flex: 1,
-                    overflowY: 'auto',
-                    padding: '16px',
-                    fontSize: '14px',
-                    lineHeight: '1.6',
-                    color: theme.text
-                  }}>
-                <pre style={{
-                  whiteSpace: 'pre-wrap',
-                  fontFamily: 'inherit',
-                  fontSize: '14px',
-                      lineHeight: '1.6',
-                  color: theme.text,
-                  margin: 0
-                }}>
-                  {(() => {
-                    const isMultiPart = selectedProblem.IsMultiPart || selectedProblem.isMultiPart
+                <div className="cq-practice-prompt-content" style={{ '--cq-statement-surface': theme.surface }}>
+                  {isDesignPractice && (
+                    <p className="cq-practice-how" style={{ color: theme.textSecondary }}>
+                      Sketch your design in the canvas. This prompt is not auto-graded.
+                    </p>
+                  )}
+                  <PracticeStatement statement={(() => {
                     const parts = selectedProblem.Parts || selectedProblem.parts || []
-                    if (isMultiPart && parts.length > 0) {
-                      if (selectedPart === 0) {
-                        return selectedProblem.Statement
-                      } else {
-                        const part = parts[selectedPart - 1]
-                        return part.statement || part.Statement || ''
-                      }
-                    }
-                    return selectedProblem.Statement
-                  })()}
-                </pre>
-                  </div>
-              </div>
+                    const part = (selectedProblem.IsMultiPart || selectedProblem.isMultiPart) && parts[selectedPart - 1]
+                    return part ? (part.statement ?? part.Statement) : (selectedProblem.Statement ?? selectedProblem.statement)
+                  })()} />
+                </div>
+              </section>
 
-
-                {/* Resize Handle Between Panes */}
                 <div
+                  className="cq-practice-splitter"
                   onMouseDown={(e) => {
                     e.preventDefault()
                     setIsResizingPanes(true)
@@ -6952,9 +6416,9 @@ function AppContent() {
                 />
 
                 {/* Right Panel: Code Editor or System Design Canvas */}
-                {selectedProblem && (selectedProblem.Type === 'system_design' || selectedProblem.type === 'system_design') ? (
-                  <div style={{
-                    width: isFullscreen ? '100vw' : `${100 - leftPaneWidth}%`,
+                {isDesignPractice ? (
+                  <div className="cq-practice-work-pane" style={{
+                    width: isFullscreen ? '100vw' : undefined,
                     height: isFullscreen ? '100vh' : 'auto',
                     position: isFullscreen ? 'fixed' : 'relative',
                     top: isFullscreen ? 0 : 'auto',
@@ -6963,8 +6427,7 @@ function AppContent() {
                     display: 'flex',
                     flexDirection: 'column',
                     backgroundColor: theme.background,
-                    overflow: 'hidden',
-                    minWidth: '300px'
+                    overflow: 'hidden'
                   }}>
                     <div style={{
                       padding: '12px 16px',
@@ -7033,687 +6496,54 @@ function AppContent() {
                       </ExcalidrawErrorBoundary>
                     </div>
                   </div>
-                ) : !isJupyterMode ? (
-                <div style={{
-                    width: `${100 - leftPaneWidth}%`,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    backgroundColor: theme.background,
-                    overflow: 'hidden',
-                    minWidth: '300px'
-                }}>
-                  <div style={{
-                      padding: '8px 16px',
-                      borderBottom: `1px solid ${theme.border}`,
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                      flexShrink: 0
-                  }}>
-                    <h4 style={{
-                      margin: 0,
-                      color: theme.text,
-                        fontSize: '13px',
-                      fontWeight: '600'
-                    }}>
-                        Code Editor
-                    </h4>
-                      <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                        <select
-                          value={selectedLanguage}
-                          onChange={(e) => {
-                            const newLanguage = e.target.value
-                            setSelectedLanguage(newLanguage)
-                            let newCode = ''
-                            if (selectedProblem && selectedProblem.Stub && selectedProblem.Stub[newLanguage]) {
-                              newCode = selectedProblem.Stub[newLanguage]
-                            } else {
-                              newCode = getDefaultStubForLanguage(newLanguage)
-                            }
-                            setCode(newCode)
-                          }}
-                            style={{
-                              padding: '4px 8px',
-                            border: `1px solid ${theme.border}`,
-                              borderRadius: '4px',
-                            backgroundColor: theme.background,
-                            color: theme.text,
-                            fontSize: '12px',
-                            fontWeight: '500',
-                            cursor: 'pointer',
-                            minWidth: '100px',
-                            fontFamily: 'inherit'
-                            }}
-                          >
-                          <option value="python">Python</option>
-                          <option value="cpp">C++</option>
-                          <option value="c">C</option>
-                          <option value="java">Java</option>
-                          <option value="javascript">JavaScript</option>
-                          <option value="typescript">TypeScript</option>
-                          <option value="swift">Swift</option>
-                          <option value="kotlin">Kotlin</option>
-                          <option value="scala">Scala</option>
-                          <option value="go">Go</option>
-                          <option value="ruby">Ruby</option>
-                          <option value="rust">Rust</option>
-                          <option value="sql">SQL</option>
-                          <option value="bash">Bash</option>
-                        </select>
-                          <button
-                          onClick={runCode}
-                          disabled={isRunning || isSubmittingCode}
-                            style={{
-                            backgroundColor: (isRunning || isSubmittingCode) ? theme.secondary : theme.primary,
-                              color: '#FFFFFF',
-                              border: 'none',
-                              borderRadius: '4px',
-                            padding: '4px 10px',
-                              fontSize: '11px',
-                            cursor: (isRunning || isSubmittingCode) ? 'not-allowed' : 'pointer',
-                            fontWeight: '500',
-                            transition: 'all 0.2s ease',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '4px'
-                            }}
-                          >
-                          {isRunning ? 'Running...' : <><IconPlay size={14} /><span style={{ marginLeft: '4px' }}>Run</span></>}
-                          </button>
-                          <button
-                          onClick={submitCode}
-                          disabled={isRunning || isSubmittingCode}
-                            style={{
-                            backgroundColor: (isRunning || isSubmittingCode) ? theme.secondary : theme.success,
-                              color: '#FFFFFF',
-                              border: 'none',
-                              borderRadius: '4px',
-                            padding: '4px 10px',
-                              fontSize: '11px',
-                            cursor: (isRunning || isSubmittingCode) ? 'not-allowed' : 'pointer',
-                            fontWeight: '500',
-                            transition: 'all 0.2s ease',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '4px'
-                        }}
-                      >
-                          {(() => {
-                            if (isSubmittingCode) return 'Submitting...'
-                            
-                            const isMultiPart = selectedProblem && (selectedProblem.IsMultiPart || selectedProblem.isMultiPart)
-                            const parts = selectedProblem && (selectedProblem.Parts || selectedProblem.parts || [])
-                            
-                            if (isMultiPart && parts.length > 0) {
-                              const totalParts = parts.length + 1
-                              const isLastPart = selectedPart >= totalParts - 1
-                              const isPartSubmitted = submittedParts[selectedPart]
-                              
-                              if (isPartSubmitted) {
-                                return <><span>✓</span>Part {selectedPart + 1} Submitted</>
-                              } else if (isLastPart) {
-                                return <><span>✓</span>Submit Final Part</>
-                              } else {
-                                return <><IconArrowRight size={14} /><span style={{ marginLeft: '4px' }}>Submit Part {selectedPart + 1} & Continue</span></>
-                              }
-                            }
-                            
-                            return <><span>✓</span>Submit</>
-                          })()}
-                      </button>
-                    </div>
-                  </div>
-                    <div data-editor-container style={{ 
-                      position: 'relative', 
-                      flex: 1, 
-                      minHeight: 0,
-                      overflow: 'hidden',
-                      backgroundColor: theme.codeBackground
-                    }}>
-                      <Editor
-                        height="100%"
-                        language={getMonacoLanguage(selectedLanguage)}
-                        value={code}
-                        onChange={(value) => handleCodeChange(value || '')}
-                        theme={isDarkMode ? 'vs-dark' : 'light'}
-                        options={{
-                          minimap: { enabled: false },
-                          fontSize: 14,
-                          lineNumbers: 'on',
-                          scrollBeyondLastLine: false,
-                          automaticLayout: true,
-                          tabSize: 2,
-                          wordWrap: 'on',
-                          wrappingIndent: 'indent',
-                            fontFamily: '"SF Mono", Monaco, "Cascadia Code", "Roboto Mono", Consolas, "Liberation Mono", "Courier New", monospace',
-                          lineHeight: 24,
-                          padding: { top: 16, bottom: 16 },
-                          scrollbar: {
-                            vertical: 'auto',
-                            horizontal: 'auto',
-                            useShadows: false,
-                            verticalHasArrows: false,
-                            horizontalHasArrows: false
-                          },
-                          readOnly: false,
-                          cursorBlinking: 'blink',
-                          cursorSmoothCaretAnimation: 'on',
-                          smoothScrolling: true,
-                          renderWhitespace: 'selection',
-                          renderLineHighlight: 'all',
-                          selectOnLineNumbers: true,
-                          roundedSelection: false,
-                          contextmenu: true,
-                          mouseWheelZoom: false,
-                          quickSuggestions: true,
-                          suggestOnTriggerCharacters: true,
-                          acceptSuggestionOnEnter: 'on',
-                          tabCompletion: 'on',
-                          wordBasedSuggestions: 'matchingDocuments',
-                          formatOnPaste: false,
-                          formatOnType: false
-                        }}
-                        onMount={(editor, monaco) => {
-                          // Add custom keyboard shortcuts
-                          editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
-                            if (selectedProblem && code.trim() && !isRunning) {
-                              runCode()
-                            }
-                          })
-                          
-                          editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL, () => {
-                            if (selectedProblem) {
-                              clearCode()
-                            }
-                          })
-                        }}
-                      />
-                        </div>
-
-                    {/* Console Output Section */}
-                    {consoleCollapsed ? (
-                    <div style={{
-                        height: '40px',
-                        borderTop: `2px solid ${theme.primary}`,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        padding: '0 16px',
-                        backgroundColor: isDarkMode ? '#252526' : '#161B22',
-                            cursor: 'pointer',
-                        flexShrink: 0,
-                        transition: 'all 0.2s ease',
-                        position: 'relative',
-                        zIndex: 5,
-                        boxShadow: '0 -2px 8px rgba(0,0,0,0.1)'
-                          }}
-                      onClick={toggleConsole}
-                      onMouseEnter={(e) => {
-                        e.currentTarget.style.backgroundColor = isDarkMode ? '#2D2D30' : '#1F2329'
-                        e.currentTarget.style.borderTopColor = theme.accent
-                      }}
-                      onMouseLeave={(e) => {
-                        e.currentTarget.style.backgroundColor = isDarkMode ? '#252526' : '#161B22'
-                        e.currentTarget.style.borderTopColor = theme.primary
-                      }}
-                      title="Click to expand console output"
-                      >
-                  <div style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                          gap: '10px'
-                  }}>
-                          <span style={{
-                            fontSize: '13px',
-                            fontWeight: '600',
-                            color: isDarkMode ? '#CCCCCC' : '#C9D1D9',
-                            textTransform: 'uppercase',
-                            letterSpacing: '0.5px'
-                  }}>
-                            Output
-                          </span>
-                          <span style={{
-                            fontSize: '11px',
-                            color: isDarkMode ? '#999' : '#888',
-                            fontStyle: 'italic',
-                            fontWeight: 'normal'
-                      }}>
-                            (Collapsed - Click to expand)
-                          </span>
-                        </div>
-                          <span style={{
-                            fontSize: '16px',
-                          color: theme.primary,
-                          fontWeight: 'bold',
-                          transition: 'transform 0.2s ease'
-                          }}>
-                          ▼
-                          </span>
-                      </div>
-                    ) : (
-                      <div data-console-container style={{
-                        height: `${consoleHeight}px`,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        backgroundColor: isDarkMode ? '#1E1E1E' : '#0D1117',
-                        borderTop: `1px solid ${theme.border}`,
-                              overflow: 'hidden',
-                        flexShrink: 0,
-                        position: 'relative'
-                            }}>
-                        {/* Resize Handle at Top */}
-                        <div
-                          onMouseDown={(e) => {
-                            e.preventDefault()
-                            setIsResizingConsole(true)
-                          }}
-                          style={{
-                            position: 'absolute',
-                            top: 0,
-                            left: 0,
-                            right: 0,
-                            height: '4px',
-                            cursor: 'row-resize',
-                            backgroundColor: 'transparent',
-                            zIndex: 10
-                          }}
-                          onMouseEnter={(e) => {
-                            e.target.style.backgroundColor = theme.primary
-                            e.target.style.opacity = '0.3'
-                          }}
-                          onMouseLeave={(e) => {
-                            if (!isResizingConsole) {
-                              e.target.style.backgroundColor = 'transparent'
-                              e.target.style.opacity = '1'
-                            }
-                          }}
-                        />
-                  <div style={{
-                          padding: '8px 16px',
-                          borderBottom: `1px solid ${theme.border}`,
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          backgroundColor: isDarkMode ? '#252526' : '#161B22',
-                          flexShrink: 0
-                  }}>
-                    <div style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '12px'
-                          }}>
-                            <span style={{
-                      fontSize: '12px',
-                              fontWeight: '600',
-                              color: isDarkMode ? '#CCCCCC' : '#C9D1D9',
-                              textTransform: 'uppercase',
-                              letterSpacing: '0.5px'
-                    }}>
-                              Output
-                            </span>
-                            {isRunning && (
-                              <span style={{
-                      fontSize: '11px',
-                                color: theme.primary,
-                    display: 'flex',
-                    alignItems: 'center',
-                                gap: '4px'
-                  }}>
-                                <LoadingSpinner theme={theme} />
-                                Running...
-                              </span>
-                            )}
-                          </div>
-                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                            {result && (
-                              <button
-                                onClick={() => setResult(null)}
-                      style={{
-                                  backgroundColor: 'transparent',
-                                  color: isDarkMode ? '#CCCCCC' : '#C9D1D9',
-                      border: 'none',
-                      fontSize: '12px',
-                      cursor: 'pointer',
-                                  padding: '4px 8px',
-                          borderRadius: '4px',
-                                  transition: 'background-color 0.2s ease'
-                        }}
-                                onMouseEnter={(e) => e.target.style.backgroundColor = 'rgba(255,255,255,0.1)'}
-                                onMouseLeave={(e) => e.target.style.backgroundColor = 'transparent'}
-                      >
-                                Clear
-                      </button>
-                            )}
-                      <button
-                              onClick={toggleConsole}
-                        style={{
-                                backgroundColor: 'transparent',
-                                color: isDarkMode ? '#CCCCCC' : '#C9D1D9',
-                          border: 'none',
-                          fontSize: '12px',
-                          cursor: 'pointer',
-                                padding: '4px 8px',
-                                borderRadius: '4px',
-                                transition: 'background-color 0.2s ease'
-                        }}
-                              onMouseEnter={(e) => e.target.style.backgroundColor = 'rgba(255,255,255,0.1)'}
-                              onMouseLeave={(e) => e.target.style.backgroundColor = 'transparent'}
-                              title="Collapse console"
-                      >
-                              ▲
-                      </button>
-                  </div>
-                </div>
-                        <div style={{
-                          flex: 1,
-                          overflow: 'hidden',
-                          padding: '0'
-                        }}>
-                          <TerminalComponent
-                            output={result ? (
-                              result.result && result.result.trim() !== '' ? result.result :
-                              result.error && result.error.trim() !== '' ? `\x1b[31mError: ${result.error}\x1b[0m` :
-                              result.compile_log && result.compile_log.trim() !== '' ? `\x1b[31m${result.compile_log}\x1b[0m` :
-                              '(No output)'
-                            ) : null}
-                            theme={theme}
-                            isDarkMode={isDarkMode}
-                            version={consoleVersion}
-                          />
-                                </div>
-                                </div>
-                              )}
-                            </div>
-                          ) : (
+                ) : !isJupyterMode || !canRunOrSubmitProblem(selectedProblem) ? (
+                  <PracticeCodingWorkspace
+                    problemId={currentProblemId}
+                    partNumber={selectedPart}
+                    isMultiPart={Boolean(selectedProblem && (selectedProblem.IsMultiPart || selectedProblem.isMultiPart))}
+                    partsCount={((selectedProblem && (selectedProblem.Parts || selectedProblem.parts)) || []).length}
+                    submittedParts={submittedParts}
+                    canRunOrSubmit={canRunOrSubmitProblem(selectedProblem)}
+                    selectedLanguage={selectedLanguage}
+                    onLanguageChange={handlePracticeLanguageChange}
+                    code={code}
+                    onCodeChange={handleCodeChange}
+                    onClearCode={clearCode}
+                    inputState={currentInputState}
+                    onInputModeChange={handlePracticeInputModeChange}
+                    onCustomInputChange={handlePracticeCustomInputChange}
+                    runState={visibleRunState}
+                    submitState={visibleSubmitState}
+                    isRunning={isRunning}
+                    isSubmitting={isSubmittingCode}
+                    onRun={runCode}
+                    onSubmit={submitCode}
+                    onClearRun={() => setRunState(createIdleRunState())}
+                    onClearSubmit={() => setSubmitState(createIdleSubmitState())}
+                    theme={theme}
+                    isDarkMode={isDarkMode}
+                    EditorComponent={Editor}
+                  />
+                ) : (
                 /* JupyterLite ML Notebook Mode */
-                <div style={{
-                    width: `${100 - leftPaneWidth}%`,
+                <div className="cq-practice-work-pane" style={{
                     display: 'flex',
                     flexDirection: 'column',
                     backgroundColor: theme.background,
-                    overflow: 'hidden',
-                    minWidth: '300px'
+                    overflow: 'hidden'
                 }}>
                   <JupyterLiteNotebook isDarkMode={isDarkMode} theme={theme} />
                             </div>
                           )}
               
-              {/* Legacy Jupyter UI - Hidden but kept for backwards compatibility */}
-              {false && (
-                <div style={{
-                    width: `${100 - leftPaneWidth}%`,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    backgroundColor: theme.background,
-                    overflow: 'hidden',
-                    minWidth: '300px'
-                }}>
-                  <div style={{
-                      padding: '12px 16px',
-                      borderBottom: `1px solid ${theme.border}`,
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                      flexShrink: 0
-                  }}>
-                    <h4 style={{
-                      margin: 0,
-                      color: theme.text,
-                        fontSize: '14px',
-                      fontWeight: '600'
-                    }}>
-                      Legacy Jupyter Notebook
-                    </h4>
-                      <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                      <select
-                        value={selectedLanguage}
-                        onChange={(e) => {
-                          const newLanguage = e.target.value
-                          setSelectedLanguage(newLanguage)
-                          let newCode = ''
-                          if (selectedProblem && selectedProblem.Stub && selectedProblem.Stub[newLanguage]) {
-                            newCode = selectedProblem.Stub[newLanguage]
-                          } else {
-                            newCode = getDefaultStubForLanguage(newLanguage)
-                          }
-                          setCode(newCode)
-                        }}
-                        style={{
-                            padding: '4px 8px',
-                          border: `1px solid ${theme.border}`,
-                          borderRadius: '4px',
-                            backgroundColor: theme.background,
-                          color: theme.text,
-                            fontSize: '12px',
-                            fontWeight: '500',
-                            cursor: 'pointer',
-                            minWidth: '100px',
-                            fontFamily: 'inherit'
-                        }}
-                      >
-                        <option value="python">Python</option>
-                        <option value="scala">Scala</option>
-                        <option value="javascript">JavaScript</option>
-                      </select>
-                      <button
-                        onClick={runAllJupyterCells}
-                        disabled={isRunning || jupyterCells.length === 0}
-                        style={{
-                          backgroundColor: isRunning ? theme.secondary : theme.primary,
-                          color: '#FFFFFF',
-                          border: 'none',
-                          borderRadius: '4px',
-                            padding: '4px 10px',
-                            fontSize: '11px',
-                          cursor: isRunning ? 'not-allowed' : 'pointer',
-                          fontWeight: '500'
-                        }}
-                      >
-                          {isRunning ? 'Running...' : <><IconPlay size={14} /><span style={{ marginLeft: '4px' }}>Run All</span></>}
-                      </button>
-                      <button
-                        onClick={submitCode}
-                        disabled={isRunning || isSubmittingCode || jupyterCells.length === 0}
-                        style={{
-                          backgroundColor: (isRunning || isSubmittingCode) ? theme.secondary : theme.success,
-                          color: '#FFFFFF',
-                          border: 'none',
-                          borderRadius: '4px',
-                            padding: '4px 10px',
-                            fontSize: '11px',
-                          cursor: (isRunning || isSubmittingCode) ? 'not-allowed' : 'pointer',
-                          fontWeight: '500'
-                        }}
-                      >
-                          {isSubmittingCode ? 'Submitting...' : <><span>✓</span>Submit</>}
-                      </button>
-                    </div>
-                  </div>
-                  <div style={{
-                      flex: 1,
-                      overflowY: 'auto',
-                      padding: '12px',
-                      backgroundColor: theme.background
-                  }}>
-                    {jupyterCells.map((cell, index) => (
-                      <div key={cell.id} style={{
-                          marginBottom: index < jupyterCells.length - 1 ? '12px' : 0,
-                          border: `1px solid ${theme.border}`,
-                          borderRadius: '4px',
-                          overflow: 'hidden'
-                      }}>
-                        <div style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          padding: '8px 12px',
-                          backgroundColor: theme.secondary,
-                          borderBottom: `1px solid ${theme.border}`
-                        }}>
-                          <div style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '8px'
-                          }}>
-                            <span style={{
-                              fontSize: '12px',
-                              color: theme.textSecondary,
-                              fontWeight: '500'
-                            }}>
-                              In [{index + 1}]:
-                            </span>
-                            <button
-                              onClick={() => runJupyterCell(cell.id)}
-                              disabled={cell.isRunning}
-                              style={{
-                                backgroundColor: cell.isRunning ? theme.secondary : theme.primary,
-                                color: '#FFFFFF',
-                                border: 'none',
-                                borderRadius: '4px',
-                                padding: '4px 8px',
-                                fontSize: '11px',
-                                cursor: cell.isRunning ? 'not-allowed' : 'pointer'
-                              }}
-                            >
-                              {cell.isRunning ? 'Running...' : 'Run'}
-                            </button>
-                            <button
-                              onClick={() => clearJupyterCell(cell.id)}
-                              style={{
-                                backgroundColor: theme.warning || '#f39c12',
-                                color: '#FFFFFF',
-                                border: 'none',
-                                borderRadius: '4px',
-                                padding: '4px 8px',
-                                fontSize: '11px',
-                                cursor: 'pointer'
-                              }}
-                            >
-                                Clear
-                            </button>
-                          </div>
-                          {jupyterCells.length > 1 && (
-                            <button
-                              onClick={() => deleteJupyterCell(cell.id)}
-                              style={{
-                                backgroundColor: 'transparent',
-                                border: 'none',
-                                fontSize: '14px',
-                                cursor: 'pointer',
-                                color: theme.error
-                              }}
-                            >
-                              ×
-                            </button>
-                          )}
-                        </div>
-                        <div style={{ padding: '12px' }}>
-                          <textarea
-                            value={cell.code}
-                            onChange={(e) => updateJupyterCell(cell.id, e.target.value)}
-                            onKeyDown={handleKeyDown}
-                            style={{
-                              width: '100%',
-                              height: '80px',
-                              padding: '8px',
-                              border: `1px solid ${theme.border}`,
-                              borderRadius: '4px',
-                              backgroundColor: theme.surface,
-                              color: theme.text,
-                              fontFamily: 'monospace',
-                              fontSize: '13px',
-                              resize: 'vertical',
-                              outline: 'none'
-                            }}
-                            placeholder="Enter code here..."
-                          />
-                          {cell.output && (
-                            <div style={{
-                              marginTop: '8px',
-                              padding: '8px',
-                              backgroundColor: theme.background,
-                              border: `1px solid ${theme.border}`,
-                              borderRadius: '4px'
-                            }}>
-                              <div style={{
-                                fontSize: '12px',
-                                color: theme.textSecondary,
-                                marginBottom: '4px',
-                                fontWeight: '500'
-                              }}>
-                                Out [{index + 1}]:
-                              </div>
-                              <pre style={{
-                                margin: 0,
-                                fontSize: '13px',
-                                color: theme.text,
-                                whiteSpace: 'pre-wrap'
-                              }}>
-                                {cell.output}
-                              </pre>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                      <button
-                        onClick={addJupyterCell}
-                        style={{
-                          backgroundColor: theme.primary,
-                          color: '#FFFFFF',
-                          border: 'none',
-                          borderRadius: '4px',
-                          padding: '6px 12px',
-                          fontSize: '12px',
-                          cursor: 'pointer',
-                          width: '100%',
-                          marginTop: '12px'
-                        }}
-                      >
-                        + Add Cell
-                      </button>
-                  </div>
-                </div>
-                          )}
                         </div>
             </div>
           ) : (
-            <div style={{ textAlign: 'center', padding: '40px', position: 'relative' }}>
-              {sidebarCollapsed && (
-                <button
-                  onClick={toggleSidebar}
-                  style={{
-                    position: 'absolute',
-                    left: 0,
-                    top: '20px',
-                    backgroundColor: theme.primary,
-                    color: '#FFFFFF',
-                    border: 'none',
-                    borderTopRightRadius: '6px',
-                    borderBottomRightRadius: '6px',
-                    padding: '8px 10px',
-                    cursor: 'pointer',
-                    zIndex: 10,
-                    boxShadow: '2px 0 8px rgba(0,0,0,0.15)',
-                    transition: 'all 0.2s ease',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center'
-                  }}
-                  onMouseEnter={(e) => e.target.style.opacity = '0.9'}
-                  onMouseLeave={(e) => e.target.style.opacity = '1'}
-                  title="Expand sidebar"
-                >
-                  <IconChevronRight size={16} />
-                </button>
-              )}
-              <p style={{ color: theme.textSecondary, fontSize: '16px' }}>
-                Select a problem from the sidebar to get started
-              </p>
-            </div>
+            <PracticeProblemState theme={theme} status="not-found" problemId={route.problemId} />
           )}
         </main>
       </div>
+      )}
 
       {/* Keyboard Shortcuts Modal */}
       {showShortcuts && (

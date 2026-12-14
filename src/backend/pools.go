@@ -11,6 +11,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
@@ -46,13 +47,28 @@ type PoolRequest struct {
 
 // QuestionPool is one stored set of questions.
 type QuestionPool struct {
-	ID          string         `json:"id"`
-	Label       string         `json:"label"`
-	Request     PoolRequest    `json:"request"`
-	Questions   []PoolQuestion `json:"questions"`
-	Provider    string         `json:"provider,omitempty"`
-	Model       string         `json:"model,omitempty"`
-	GeneratedAt string         `json:"generatedAt"`
+	ID             string         `json:"id"`
+	Label          string         `json:"label"`
+	Kind           string         `json:"kind,omitempty"`
+	Track          string         `json:"track,omitempty"`
+	VerifiedDigest string         `json:"verifiedDigest,omitempty"`
+	Request        PoolRequest    `json:"request"`
+	Questions      []PoolQuestion `json:"questions"`
+	Provider       string         `json:"provider,omitempty"`
+	Model          string         `json:"model,omitempty"`
+	GeneratedAt    string         `json:"generatedAt"`
+}
+
+func sanitizePoolForResponse(pool *QuestionPool) *QuestionPool {
+	if pool == nil {
+		return nil
+	}
+	copyPool := *pool
+	copyPool.VerifiedDigest = ""
+	if pool.Questions != nil {
+		copyPool.Questions = append([]PoolQuestion(nil), pool.Questions...)
+	}
+	return &copyPool
 }
 
 func poolsDir() string {
@@ -215,6 +231,8 @@ func handleInterviewPools(w http.ResponseWriter, r *http.Request) {
 		type poolView struct {
 			ID          string `json:"id"`
 			Label       string `json:"label"`
+			Kind        string `json:"kind,omitempty"`
+			Track       string `json:"track,omitempty"`
 			Count       int    `json:"count"`
 			GeneratedAt string `json:"generatedAt"`
 			Provider    string `json:"provider,omitempty"`
@@ -223,7 +241,7 @@ func handleInterviewPools(w http.ResponseWriter, r *http.Request) {
 		views := make([]poolView, 0, len(pools))
 		for _, p := range pools {
 			views = append(views, poolView{
-				ID: p.ID, Label: p.Label, Count: len(p.Questions),
+				ID: p.ID, Label: p.Label, Kind: p.Kind, Track: p.Track, Count: len(p.Questions),
 				GeneratedAt: p.GeneratedAt, Provider: p.Provider, Model: p.Model,
 			})
 		}
@@ -242,7 +260,10 @@ func handleCreatePool(w http.ResponseWriter, r *http.Request) {
 	if !requireInterviewer(w, r) {
 		return
 	}
-	var req PoolRequest
+	var req struct {
+		PoolRequest
+		LLM *llmSetupInput `json:"llm,omitempty"`
+	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad request: "+err.Error())
 		return
@@ -251,37 +272,209 @@ func handleCreatePool(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "company, role and level are required")
 		return
 	}
-	if req.Count <= 0 {
-		req.Count = 5
+	isPilot := strings.TrimSpace(req.QuestionType) == verifiedCodingPilotKind
+	pilotTrack := verifiedCodingPilotTrack
+	if isPilot {
+		if strings.TrimSpace(req.InterviewType) != "" {
+			pilotTrack = strings.ToLower(strings.TrimSpace(req.InterviewType))
+		}
+		if !isSupportedVerifiedCodingPilotTrack(pilotTrack) {
+			writeJSONError(w, http.StatusBadRequest, "verified coding pilot does not support track "+pilotTrack)
+			return
+		}
+		if !verifiedCodingPilotTrackEnabled(pilotTrack) {
+			writeJSONError(w, http.StatusForbidden, "verified coding pilot is disabled")
+			return
+		}
+		if req.Count <= 0 {
+			req.Count = 1
+		} else if req.Count != 1 {
+			writeJSONError(w, http.StatusBadRequest, "verified coding pilot requires count 1")
+			return
+		}
+	} else {
+		if req.Count <= 0 {
+			req.Count = 5
+		}
+		if req.Count > 20 {
+			writeJSONError(w, http.StatusBadRequest, "count must be 20 or fewer")
+			return
+		}
 	}
-	if req.Count > 20 {
-		writeJSONError(w, http.StatusBadRequest, "count must be 20 or fewer")
+
+	var providerID, modelID, tempKey string
+	if req.LLM != nil {
+		provider, err := validateLLMPair(req.LLM.Provider, req.LLM.Model)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, scrubSecret(err.Error(), req.LLM.APIKey))
+			return
+		}
+		providerID, modelID = provider.ID, req.LLM.Model
+		if req.LLM.APIKey != "" {
+			if !requireTemporaryKeyAccess(w, r) {
+				return
+			}
+			if temporaryKeysDisabled() {
+				writeJSONErrorWithCode(w, http.StatusForbidden, errCodeLLMCredentialUnavailable, "temporary LLM keys are disabled")
+				return
+			}
+			if !providerSupportsTemporaryKey(provider) {
+				writeJSONError(w, http.StatusBadRequest, "provider "+provider.ID+" does not support temporary API keys")
+				return
+			}
+			if err := validateTemporaryAPIKey(req.LLM.APIKey); err != nil {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			for _, field := range []string{req.Company, req.Role, req.Level, req.InterviewType, req.QuestionType, req.JobSummary} {
+				if strings.Contains(field, req.LLM.APIKey) {
+					writeJSONError(w, http.StatusBadRequest, "pool metadata must not contain the API key")
+					return
+				}
+			}
+			tempKey = req.LLM.APIKey
+		} else if !providerConfigured(provider) {
+			writeJSONError(w, http.StatusBadRequest, "provider "+provider.ID+" has no credentials configured ("+provider.KeyEnv+")")
+			return
+		}
+	} else {
+		providerID, modelID = defaultLLMSelection()
+	}
+
+	label := fmt.Sprintf("%s %s %s", req.Company, req.Role, req.Level)
+	var pool *QuestionPool
+	if isPilot {
+		var prompt string
+		switch pilotTrack {
+		case verifiedCodingPilotTrack:
+			prompt = buildVerifiedCodingPrompt(req.PoolRequest)
+		case verifiedCodingPilotMLETrack:
+			prompt = buildVerifiedMLEPrompt(req.PoolRequest)
+		case verifiedCodingPilotQuantTrack:
+			prompt = buildVerifiedQuantPrompt(req.PoolRequest)
+		default:
+			writeJSONError(w, http.StatusBadRequest, "verified coding pilot does not support track "+pilotTrack)
+			return
+		}
+		raw, err := llmCompleteFn(providerID, modelID, llmRequest{
+			System:      "You generate strict JSON specifications for bounded coding problems.",
+			Prompt:      prompt,
+			Temperature: 0.2,
+			MaxTokens:   maxPilotCompletionTokens,
+			apiKey:      tempKey,
+		})
+		if err != nil {
+			var httpErr *llmHTTPStatusError
+			if tempKey != "" && errors.As(err, &httpErr) && httpErr.statusCode == http.StatusUnauthorized {
+				writeJSONErrorWithCode(w, http.StatusConflict, errCodeLLMCredentialUnavailable, "temporary LLM credential was rejected by the provider")
+				return
+			}
+			writeJSONError(w, http.StatusBadGateway, "verified coding pilot generation failed: "+scrubSecret(err.Error(), tempKey))
+			return
+		}
+
+		var statement string
+		var questionTitle string
+		var questionRubric []string
+		var sweBundle *VerifiedCodingBundle
+		var mleBundle *VerifiedCodingMLEBundle
+		var quantBundle *VerifiedCodingQuantBundle
+		switch pilotTrack {
+		case verifiedCodingPilotTrack:
+			sweBundle, statement, err = verifyPilotProposal(raw)
+			questionTitle = "Contiguous Runs Meeting Threshold"
+			questionRubric = []string{"Problem decomposition", "Edge case handling", "Time and space complexity"}
+		case verifiedCodingPilotMLETrack:
+			mleBundle, statement, err = verifyMLEPilotProposal(raw)
+			questionTitle = verifiedCodingMLEQuestionTit
+			questionRubric = []string{"Problem formulation", "Edge case handling", "Time and space complexity"}
+		case verifiedCodingPilotQuantTrack:
+			quantBundle, statement, err = verifyQuantPilotProposal(raw)
+			questionTitle = verifiedCodingQuantQuestionTit
+			questionRubric = []string{"Algorithmic efficiency", "Numerical precision", "Edge case handling"}
+		}
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, "verified coding pilot verification failed: "+scrubSecret(err.Error(), tempKey))
+			return
+		}
+		interviewMu.Lock()
+		var digest string
+		var saveBundleErr error
+		switch pilotTrack {
+		case verifiedCodingPilotTrack:
+			digest, saveBundleErr = saveVerifiedCodingBundle(sweBundle)
+		case verifiedCodingPilotMLETrack:
+			digest, saveBundleErr = saveVerifiedCodingMLEBundle(mleBundle)
+		case verifiedCodingPilotQuantTrack:
+			digest, saveBundleErr = saveVerifiedCodingQuantBundle(quantBundle)
+		}
+		if saveBundleErr != nil {
+			interviewMu.Unlock()
+			writeJSONError(w, http.StatusInternalServerError, "could not store the verified coding tests")
+			return
+		}
+		pool = &QuestionPool{
+			ID:             uuid.NewString(),
+			Label:          label,
+			Kind:           verifiedCodingPilotKind,
+			Track:          pilotTrack,
+			VerifiedDigest: digest,
+			Request:        req.PoolRequest,
+			Questions: []PoolQuestion{{
+				ID:        uuid.NewString(),
+				Title:     questionTitle,
+				Statement: statement,
+				Primitive: "code",
+				Rubric:    questionRubric,
+			}},
+			Provider:    providerID,
+			Model:       modelID,
+			GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		}
+		err = savePool(pool)
+		interviewMu.Unlock()
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, scrubSecret(err.Error(), tempKey))
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]interface{}{"pool": sanitizePoolForResponse(pool)})
 		return
 	}
 
-	// The pool uses the server-side provider layer, never a client-supplied key.
-	providerID, modelID := defaultLLMSelection()
 	raw, err := llmCompleteFn(providerID, modelID, llmRequest{
 		System:      "You write realistic, fair technical interview questions.",
-		Prompt:      buildPoolPrompt(req),
+		Prompt:      buildPoolPrompt(req.PoolRequest),
 		Temperature: 0.7,
+		apiKey:      tempKey,
 	})
 	if err != nil {
 		// Nothing is stored on failure, so a partial pool can never be drawn from.
-		writeJSONError(w, http.StatusBadGateway, "question generation failed: "+err.Error())
+		var httpErr *llmHTTPStatusError
+		if tempKey != "" && errors.As(err, &httpErr) && httpErr.statusCode == http.StatusUnauthorized {
+			writeJSONErrorWithCode(w, http.StatusConflict, errCodeLLMCredentialUnavailable, "temporary LLM credential was rejected by the provider")
+			return
+		}
+		writeJSONError(w, http.StatusBadGateway, "question generation failed: "+scrubSecret(err.Error(), tempKey))
 		return
 	}
 	questions, err := parsePoolJSON(raw)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "question generation failed: "+err.Error())
+		writeJSONError(w, http.StatusBadGateway, "question generation failed: "+scrubSecret(err.Error(), tempKey))
 		return
 	}
+	for i := range questions {
+		questions[i].Title = scrubSecret(questions[i].Title, tempKey)
+		questions[i].Statement = scrubSecret(questions[i].Statement, tempKey)
+		questions[i].Primitive = scrubSecret(questions[i].Primitive, tempKey)
+		for j := range questions[i].Rubric {
+			questions[i].Rubric[j] = scrubSecret(questions[i].Rubric[j], tempKey)
+		}
+	}
 
-	label := fmt.Sprintf("%s %s %s", req.Company, req.Role, req.Level)
-	pool := &QuestionPool{
+	pool = &QuestionPool{
 		ID:          uuid.NewString(),
 		Label:       label,
-		Request:     req,
+		Request:     req.PoolRequest,
 		Questions:   questions,
 		Provider:    providerID,
 		Model:       modelID,
@@ -292,10 +485,10 @@ func handleCreatePool(w http.ResponseWriter, r *http.Request) {
 	err = savePool(pool)
 	interviewMu.Unlock()
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, scrubSecret(err.Error(), tempKey))
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]interface{}{"pool": pool})
+	writeJSON(w, http.StatusCreated, map[string]interface{}{"pool": sanitizePoolForResponse(pool)})
 }
 
 // handleInterviewPoolRoutes serves one pool by id.
@@ -318,7 +511,7 @@ func handleInterviewPoolRoutes(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "pool not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"pool": pool})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"pool": sanitizePoolForResponse(pool)})
 }
 
 // poolEligible reports whether a round's statement can be replaced by a generated question.
@@ -338,6 +531,22 @@ func validatePool(pool *QuestionPool) error {
 	}
 	if len(pool.Questions) == 0 {
 		return fmt.Errorf("pool %s has no questions", pool.ID)
+	}
+	if isVerifiedCodingPilotPool(pool) {
+		if !isSupportedVerifiedCodingPilotTrack(pool.Track) {
+			return fmt.Errorf("pool %s has invalid pilot track %q", pool.ID, pool.Track)
+		}
+		if len(pool.Questions) != 1 {
+			return fmt.Errorf("pool %s pilot must have exactly 1 question", pool.ID)
+		}
+		if !isValidSHA256Hex(pool.VerifiedDigest) {
+			return fmt.Errorf("pool %s pilot has invalid verified digest", pool.ID)
+		}
+		q := pool.Questions[0]
+		if q.ID == "" || strings.TrimSpace(q.Title) == "" || strings.TrimSpace(q.Statement) == "" || q.Primitive != "code" {
+			return fmt.Errorf("pool %s pilot question is incomplete", pool.ID)
+		}
+		return nil
 	}
 	seen := make(map[string]bool, len(pool.Questions))
 	for i, q := range pool.Questions {

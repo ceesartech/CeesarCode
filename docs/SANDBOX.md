@@ -20,7 +20,7 @@ host
              --pids-limit=128
              --cpus=1
              tmpfs /tmp (64m)
-             -v ceesarcode-runtime:/runtime   (the only writable path)
+             job-scoped runtime volume at /runtime (read-only for private cases)
              --mount .../data readonly at /data   (modeling rounds only)
 
            checker container            <-- trusted checker, separate run
@@ -45,14 +45,14 @@ host, which is why the recommended deployment is a dedicated machine, not a shar
 
 | Control | Mechanism | Where |
 | --- | --- | --- |
-| No network | `--network=none` | `executor/src/main.rs` `docker_argv` |
+| No network | `--network=none` | `src/executor/src/main.rs`, `docker_argv` |
 | No persisted container logs | `--log-driver=none` | same |
 | Read-only root filesystem | `--read-only` + `tmpfs /tmp` | same |
 | Memory cap | `--memory` and `--memory-swap` | same |
 | Process cap (fork bombs) | `--pids-limit=128` | same |
 | CPU cap | `--cpus=1` | same |
 | No privilege escalation | `--cap-drop=ALL --security-opt=no-new-privileges` | same |
-| Wall-clock timeout | watchdog runs `docker kill`, then `docker rm -f` with 3 attempts | `run_container` |
+| Wall-clock timeout | Stop waiting for the attached client and force-remove the owned container within the cleanup budget | `src/executor/src/docker_lifecycle.rs`, `run_container` |
 | Output flood | stdout/stderr capped at 64 KiB, rest drained | `read_capped` |
 | Path escape | `submission_dir` must resolve inside the runtime volume | `validate_under_runtime` |
 | Answer leakage | expected `.out` files never enter the candidate container | `stage_inputs`, `run_checker` |
@@ -62,9 +62,7 @@ host, which is why the recommended deployment is a dedicated machine, not a shar
 | Concurrent limits | one container per test case, run sequentially | `judge_mode` |
 | Deterministic numerics | `OMP`/`OPENBLAS`/`MKL`/`NUMEXPR` pinned to 1, `PYTHONHASHSEED=0` | `docker_argv` |
 
-The timeout is enforced by killing the **container**, not just the Docker client, so a
-submission cannot outlive its budget. `EXECUTION_TIMEOUT_SECONDS` and `MAX_MEMORY_MB`
-are read by the backend and passed in the job.
+On timeout, the executor stops the Docker client and asks the daemon to force-remove the sandbox. `EXECUTION_TIMEOUT_SECONDS` and `MAX_MEMORY_MB` are read by the backend and passed in the job.
 
 ## Mount scope
 
@@ -160,21 +158,6 @@ daemon's log store without bound, outside the 64 KiB cap the executor applies to
 reads. The executor still reads both streams itself, so a judged round keeps the output
 it needs while the daemon keeps nothing.
 
-## Timeout cleanup
-
-A container that outlives its budget is not merely abandoned. The watchdog in
-`run_container`:
-
-1. waits on a channel that the normal exit signals;
-2. on timeout, runs `docker kill <name>` so the process tree dies even if the client is
-   stuck;
-3. runs `docker rm -f <name>` and retries up to three times with a 200 ms pause, so a
-   container that is slow to release its mount does not linger;
-4. marks the result `timed_out`, which the caller turns into a time-limit verdict.
-
-The container name is derived from the submission id and sanitized to alphanumerics and
-hyphens, so a hostile id cannot inject flags through `--name`.
-
 ## Whole-job deadline
 
 Judging starts one container per test case, so a per-case timeout alone cannot bound a
@@ -191,8 +174,7 @@ timeout plus 15 seconds.
 3. when too little remains to start a case, no further containers start: every remaining
    case is reported as `IE` with the message `Job deadline exceeded; test case not run`,
    and the verdict is `Error`. Cases that did run are cleaned up as usual;
-4. a case killed at its own per-case limit is a real time limit (`TLE`, `Rejected`), but a
-   case killed early because the budget clamped its limit is `IE` (`timed_out_outcome`).
+4. a case confirmed running by Docker before and at its own cutoff can be classified as a real time limit (`TLE`, `Rejected`). A case killed early because the whole-job budget shortened its limit is `IE` (`timed_out_outcome`). An ambiguous launch or attach timeout is also an infrastructure error.
 
 Cases cut short by the budget say nothing about the candidate's code, so they are
 infrastructure errors: the backend flags the round for an interviewer instead of scoring
@@ -203,9 +185,11 @@ The overall verdict only ever gets worse, in the order `Accepted`, `Rejected`,
 missing expected output, is therefore never replaced by a later time limit or wrong
 answer, and the backend refuses to score any result containing an `IE` case.
 
-Every `docker kill` and `docker rm -f` used for cleanup is bounded by
-`CLEANUP_COMMAND_TIMEOUT` (10 seconds per attempt), so a wedged Docker daemon cannot hold
-the executor past its deadline.
+### Sandbox lifecycle and grades
+
+The Docker client's exit code alone is not a candidate result. The executor uses a private container-ID file outside the sandbox mounts and checks the daemon's state. To grade a completed process, the container must have started and finished without a daemon error, and its exit code must match the attached client. A confirmed exit such as 125, 126, or 127 is a normal candidate runtime error. Missing or contradictory state, an unstarted container, or failed cleanup leaves the attempt unscored. A checker must also exit successfully and return complete output before its verdict is used.
+
+The executor explicitly removes the owned container and its anonymous volumes after inspection, using a shared finalization budget. It never removes a container based only on a name if the ID was not recorded. If the executor dies or the daemon is unavailable, check the app logs for the recorded attempt name or container ID, verify ownership, and reconcile any leftover on the Docker host. Do not prune unrelated workloads or delete the named runtime volume.
 
 A job JSON without `deadline_seconds`, or with `0`, has no whole-job deadline. The
 backend's process watchdog fires 30 seconds after the deadline, and only matters if the
@@ -244,14 +228,7 @@ read-only dataset mount with no writable alias, the checker-only `/check` mount,
 `CQ_SANDBOX_SCOPE` value handling, and BLAS thread pinning. They do not start a
 container, so they pass without a Docker daemon.
 
-An end-to-end check requires a running Docker daemon:
-
-```bash
-make start
-# submit a program that loops forever, then confirm it is killed:
-curl -s localhost:8080/api/run -d '{"language":"python","files":{"Main.py":"while True: pass"}}'
-# expect a time-limit response within EXECUTION_TIMEOUT_SECONDS, not a hang
-```
+`make verify` also exercises the lifecycle with a fake Docker client, including a missing or unstarted container, inconsistent state, confirmed reserved-code exits, bounded timeouts, and checker failures. For a live happy-path check on a running daemon, follow [local practice setup](LOCAL_PRACTICE_SETUP.md). Use an isolated local stack for any launch-failure smoke test, not an active interview or a shared daemon.
 
 ## Known limits
 

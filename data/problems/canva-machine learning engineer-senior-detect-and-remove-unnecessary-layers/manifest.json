@@ -11,5 +11,6 @@
     "cpp": "#include \u003ciostream\u003e\n#include \u003cvector\u003e\n#include \u003cstring\u003e\n// Assume a JSON parsing library is available (e.g., rapidjson)\n\nclass Solution {\npublic:\n    std::vector\u003cstd::string\u003e detectUnnecessaryLayers(/* JSON representation of the design */) {\n        // Your code here\n        // Input: JSON data representing the Canva design\n        // Output: List of layer IDs to remove (strings)\n        return {};\n    }\n};",
     "java": "import org.json.JSONObject;\nimport java.util.List;\nimport java.util.ArrayList;\n\nclass Solution {\n    public List\u003cString\u003e detectUnnecessaryLayers(JSONObject designJson) {\n        // Your code here\n        // Input: designJson (JSONObject representing the Canva design)\n        // Output: List of layer IDs to remove (Strings)\n        return new ArrayList\u003c\u003e();\n    }\n}",
     "python": "def detect_unnecessary_layers(design_json):\n    \"\"\"Detects and returns a list of layer IDs to remove.\"\"\"\n    # Your code here\n    # Input: design_json (JSON representing the Canva design)\n    # Output: List of layer IDs to remove (strings)\n    return []"
-  }
+  },
+  "Type": "draft"
 }

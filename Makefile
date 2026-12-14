@@ -1,24 +1,30 @@
 # CeesarCode: clone and run.
 #
-#   make start     build the sandbox image and start the stack (the only command you need)
-#   make stop      stop the stack
-#   make logs      follow application logs
-#   make test      run the backend and executor test suites
+#   make start           build the sandbox and start the local HTTPS stack
+#   make start-practice  start the loopback HTTP stack without requiring keys
+#   make stop            stop the stack
+#   make logs            follow application logs
+#   make test            run the backend and executor test suites
 #
-# Only Docker is required. Nothing else needs to be installed on the host.
+# Local HTTPS requires Docker and OpenSSL. HTTP practice requires only Docker.
 
 SHELL := /bin/bash
 COMPOSE := docker compose
+COMPOSE_PRACTICE := $(COMPOSE) --env-file /dev/null -f docker-compose.yml
+COMPOSE_LOCAL_HTTPS := $(COMPOSE) -f docker-compose.yml -f docker-compose.local-https.yml
+LOCAL_TLS_DIR ?= $(HOME)/.config/ceesarcode/local-tls
 SANDBOX_IMAGE := ceesarcode/sandbox:latest
 SANDBOX_ML_IMAGE := ceesarcode/sandbox-ml:latest
 
 .DEFAULT_GOAL := help
 
-.PHONY: help start run stop logs ps sandbox sandbox-ml verify-sandbox verify-ml test test-backend test-executor verify fmt clean
+.PHONY: help start run start-practice stop logs ps start-local-https stop-local-https logs-local-https setup-code sandbox sandbox-ml verify-sandbox verify-ml test test-backend test-executor verify fmt clean
 
 help:
 	@echo "CeesarCode:"
-	@echo "  make start          build the sandbox image and start the stack"
+	@echo "  make start          build and start local HTTPS with browser pairing"
+	@echo "  make start-practice start HTTP practice without setting up keys"
+	@echo "  make setup-code     mint a one-time pairing code for Interview Mode"
 	@echo "  make stop           stop the stack"
 	@echo "  make logs           follow application logs"
 	@echo "  make ps             show stack status"
@@ -31,14 +37,41 @@ help:
 	@echo "  make fmt            format Go and Rust sources"
 	@echo "  make clean          stop the stack and remove the runtime volume"
 	@echo ""
-	@echo "Then open http://localhost:8080"
+	@echo "After make start, open https://127.0.0.1:8443"
+	@echo "After make start-practice, open http://127.0.0.1:8080"
 
-# `start` is the documented entrypoint; `run` is kept as an alias.
-start: sandbox
-	$(COMPOSE) up -d --build
+start: start-local-https
+
+# Keep the keyless profile isolated from a manual deployment's settings.
+start-practice:
+	bash scripts/check-practice-docker.sh
+	$(MAKE) sandbox
+	COMPOSE_PROFILES= CQ_PUBLISH=127.0.0.1:8080 CQ_INTERVIEWER_TOKEN= CQ_BEHIND_TLS_PROXY= CQ_TLS_CERT= CQ_TLS_KEY= \
+		GEMINI_API_KEY= OPENAI_API_KEY= OPENROUTER_API_KEY= CLOUDFLARE_API_TOKEN= CLOUDFLARE_ACCOUNT_ID= TAVILY_API_KEY= \
+		CQ_DISABLE_TEMPORARY_LLM_KEYS=1 $(COMPOSE_PRACTICE) up --build --wait --wait-timeout 120
 	@echo ""
-	@echo "CeesarCode is starting. Open http://localhost:8080"
-	@echo "Logs: make logs"
+	@echo "CeesarCode practice is ready at http://127.0.0.1:8080"
+	@echo "Logs: $(COMPOSE_PRACTICE) logs app"
+
+start-local-https: sandbox
+	CQ_LOCAL_TLS_DIR="$(LOCAL_TLS_DIR)" ./scripts/local-tls.sh
+	CQ_PUBLISH=127.0.0.1:8443 CQ_LOCAL_TLS_DIR="$(LOCAL_TLS_DIR)" $(COMPOSE_LOCAL_HTTPS) up -d --build
+	@echo ""
+	@echo "CeesarCode local HTTPS is starting at https://127.0.0.1:8443"
+	@echo "Trust this public CA once in your browser or OS trust store (do not bypass warnings):"
+	@echo "  $(LOCAL_TLS_DIR)/ca.crt"
+	@echo "Then open https://127.0.0.1:8443, choose Start an interview, and run:"
+	@echo "  make setup-code"
+
+stop-local-https:
+	CQ_PUBLISH=127.0.0.1:8443 CQ_LOCAL_TLS_DIR="$(LOCAL_TLS_DIR)" $(COMPOSE_LOCAL_HTTPS) down
+
+logs-local-https:
+	CQ_PUBLISH=127.0.0.1:8443 CQ_LOCAL_TLS_DIR="$(LOCAL_TLS_DIR)" $(COMPOSE_LOCAL_HTTPS) logs -f
+
+setup-code:
+	@test -t 1 || { echo "Run make setup-code in a local terminal; do not redirect the code." >&2; exit 1; }
+	@CQ_PUBLISH=127.0.0.1:8443 CQ_LOCAL_TLS_DIR="$(LOCAL_TLS_DIR)" $(COMPOSE_LOCAL_HTTPS) exec app /app/server -issue-setup-code
 
 run: start
 
@@ -85,6 +118,16 @@ verify:
 	@cd src/executor && cargo test
 	@echo "==> frontend: undefined-name check"
 	@cd src/frontend && npm run --silent lint
+	@echo "==> practice startup contract tests"
+	@node --test scripts/start-practice.test.mjs
+	@echo "==> frontend: API tests"
+	@cd src/frontend && node --test scripts/interview-api.test.mjs
+	@echo "==> frontend: home navigation tests"
+	@cd src/frontend && node --test scripts/home-navigation.test.mjs
+	@echo "==> frontend: practice workspace tests"
+	@cd src/frontend && node --test scripts/practice-workspace.test.mjs
+	@echo "==> frontend: verified coding pilot tests"
+	@cd src/frontend && node --test scripts/verified-coding-pilot.test.mjs
 	@echo "==> frontend: production build"
 	@cd src/frontend && npm run --silent build
 	@echo ""

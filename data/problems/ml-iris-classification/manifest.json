@@ -5,5 +5,6 @@
   "languages": ["python"],
   "stub": {
     "python": "import pandas as pd\nimport numpy as np\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.ensemble import RandomForestClassifier\nfrom sklearn.metrics import accuracy_score\nimport matplotlib.pyplot as plt\n\n# Load the dataset\ndf = pd.read_csv('IRIS.csv')\nprint('Dataset shape:', df.shape)\nprint('Columns:', df.columns.tolist())\nprint('Species distribution:')\nprint(df['species'].value_counts())\n\n# TODO: Implement your ML model here\n"
-  }
+  },
+  "Type": "draft"
 }

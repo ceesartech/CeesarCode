@@ -292,10 +292,11 @@ wheels/
 # Development artifacts
 /frontend/test.json
 
-# Interview runtime state: sessions, events and frozen artifacts are created by the
-# running server and must never be committed. Tracks, templates and private fixtures
-# under data/interviews/ ARE committed.
-data/interviews/sessions/
+# Interview runtime state may be created from the repo root or the backend
+# directory. Keep it out of Git without hiding the reviewed fixtures.
+**/data/interviews/sessions/
+**/data/interviews/pools/
+**/data/interviews/private/verified-coding/
 
 # Keep sample-questions.json as it's documentation/example
 # Keep core infrastructure files

@@ -6,6 +6,13 @@
 *.log
 .DS_Store
 
+# Keep local credentials out of the build context, not just out of the image.
+**/.env
+**/.env.*
+**/secrets
+**/*.sops.env
+deploy/env
+
 # Build outputs, rebuilt inside the image
 src/executor/target
 src/frontend/node_modules

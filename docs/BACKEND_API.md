@@ -174,7 +174,10 @@ Updates system design drawing data for a problem.
 ### Code Execution
 
 #### `POST /api/submit`
-Submits code for evaluation against all test cases.
+Submits coding solutions for evaluation against all test cases. Practice problems
+with manifest `Type` of `system_design` or `draft` return `400` before the executor
+is invoked. Older coding problems may omit `Type`. An unreadable or invalid manifest
+returns `500` rather than assuming grading is allowed.
 
 **Request**:
 ```json
@@ -840,7 +843,7 @@ Errors always use the shared body shape:
 | Status | Condition | Example body |
 | --- | --- | --- |
 | `400` | Body is not valid JSON, or the body exceeds its limit (4 MiB for any `/api/` path; see [Request limits and timeouts](#request-limits-and-timeouts)). | `{"error": "bad request: unexpected EOF"}` |
-| `400` | Track id does not exist. | `{"error": "unknown track: astronaut"}` |
+| `400` | Track id does not exist. | `{"error": "unknown interview track"}` |
 | `400` | Draft file name is not a base name (path traversal). | `{"error": "invalid file name: ../escape.py"}` |
 | `400` | More than 16 draft files, or one file over 1 MiB. | `{"error": "too many files"}` |
 | `400` | `run` on a round whose `primitive` is neither `code` nor `modeling`. | `{"error": "this round has no executable step"}` |
@@ -878,6 +881,7 @@ including a frozen round and a published session, and `report` is readable at an
 | `JUDGE_DEADLINE_MAX_SECONDS` | Backend (`src/backend/interview.go`) | `1800` | Upper bound of the fixture-sized judge budget. |
 | `LLM_MAX_CALLS_PER_MINUTE` | Backend (`src/backend/llm.go`) | `30` | Rolling per-minute cap on provider calls. Candidate assistant calls may use at most 75 percent of it, rounded down but at least one; the rest is held for interviewer reviews, summaries, and pool generation. A throttled assistant call returns `429` and records nothing. |
 | `CQ_INTERVIEWER_TOKEN` | Backend (`src/backend/security.go`) | unset | When set, interviewer actions and problem-bank changes require the `X-Interviewer-Token` header, and callers without it see a projected session. Unset means local practice mode. See [Access and Hardening](#access-and-hardening). |
+| `CQ_DISABLE_TEMPORARY_LLM_KEYS` | Backend (`src/backend/interview_llm_setup.go`) | unset | `1` stops accepting and using temporary provider keys. Revocation remains available. |
 
 `CQ_SANDBOX_SCOPE=volume` is a fallback for engines without volume subpath support. It
 mounts the entire runtime volume, so a submission can read every other submission
@@ -888,8 +892,27 @@ local practice mode may use it. No other value widens the mount. See
 
 ### LLM Providers
 
-The AI features share one allowlisted provider and model. Keys come from the environment
-only; no response ever contains any part of a key.
+Interview Mode uses one allowlisted provider and model for question pool generation,
+candidate assistance, LLM interviewer review, and notes summary. Pick the pair on the
+setup screen. A session created from a saved pool inherits its recorded pair. If an
+explicit pair conflicts with the pool, session creation returns `409`. A pool with no
+recorded provenance uses the explicit pair or the server default. An unavailable pinned
+pair does not silently switch to another model.
+
+The shared Chat Completions adapter uses OpenAI's `max_completion_tokens` when an output
+cap is requested and does not send `temperature` to the supported GPT-6 models or
+Google AI Studio models starting with Gemini 3.6. Other compatible providers retain
+`max_tokens` for capped requests. If the model runs out of tokens without returning
+text, the adapter reports a failure instead of recording an empty reply as a success.
+Upstream HTTP errors expose the status, not the provider's raw response, which can
+contain sensitive information.
+
+Credentials normally come from the server environment. Authenticated interviewers can
+also enter a temporary **Provider API key** in the pool form. This is not the **Interviewer
+token**: the token grants permission to manage sessions and pools. Temporary keys require
+that token plus HTTPS, a trusted TLS proxy, or a direct connection to a loopback-only
+backend. A localhost Docker port mapping alone is not sufficient if the backend sees a
+Docker bridge peer. An empty field uses the configured server credential.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
@@ -903,30 +926,43 @@ only; no response ever contains any part of a key.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/v1/llm/config` | Allowlist, current default, and a per-provider `configured` boolean. |
-| `POST` | `/api/v1/interviews/{id}/llm` | Per-session provider and model override. Both must be allowlisted, and the provider must have credentials, or the call returns `400`. |
+| `GET` | `/api/v1/llm/config` | Allowlist, default pair, and per-provider `configured` and `temporaryKeySupported` flags. `interviewerTokenRequired`, `interviewerAuthorized`, and `temporaryKeysAllowed` describe this caller's setup access. |
+| `POST` | `/api/v1/interviews/{id}/llm` | Select a pair on an unpinned session, or submit `{provider, model, apiKey}` to attach or replace a temporary credential. It must match a pinned pair. |
+| `DELETE` | `/api/v1/interviews/{id}/llm` | Revoke a temporary credential without switching to the server key. Only an authenticated interviewer may revoke it. |
 
-`POST /api/v1/interviews/{id}/llm` validates in three steps and returns `400` at the
-first that fails: the provider id must be in the allowlist, the model must belong to that
-provider, and the provider's key must be present. Workers AI also needs
-`CLOUDFLARE_ACCOUNT_ID`. Accepting a provider with no key would only defer the failure to
-the first call, so the selection is refused up front. See
-[Access and Hardening](#access-and-hardening) for the exact bodies.
+Pool and session creation accept an optional `llm` object with `provider`, `model`, and
+optional `apiKey`. Use the pair from the allowlist, and do not log bodies that can carry
+a key. A plain interview can run without inference. Workers AI requires the operator to
+configure `CLOUDFLARE_ACCOUNT_ID`, even if the interviewer supplies a token.
+
+Pool generation uses a supplied key for that request only. If the interviewer starts the
+session with that key, the backend holds it only in process memory, scoped to the session
+and its pair. It expires at publication, revocation, restart, or eight hours after it was
+attached, whichever comes first. The persisted session contains only the pair and its
+nonsecret credential mode. After expiry or restart, use **Open an existing interview**
+with its session ID if the page is no longer open, then **Save temporary key** to resume
+inference. The service will not fall back to a server key. If a credential is missing or
+revoked, an assistant call records no turn. Provider keys are not returned in responses,
+stored in browser storage, included in evidence files, or written to logs.
+
+To downgrade to a backend without temporary key support, first disable temporary key
+use (`CQ_DISABLE_TEMPORARY_LLM_KEYS=1`) and take any active temporary-mode sessions
+out of service. On the current build, run the backend with `--check-llm-rollback` against
+the actual session directory. In Compose, that is `docker compose exec app /app/server
+--check-llm-rollback`. Do not downgrade unless the check passes.
 
 ### Question Pools
 
-A pool is a stored set of generated questions. Creating a session with `poolId` draws a
-distinct question for every round that is **not** judged against fixtures, and needs the
-interviewer token when one is set, because choosing a pool reads the question bank. A
-question whose statement matches one already drawn, ignoring case and spacing, is not
-drawn twice. Executable
-rounds keep their fixture-backed statement, because a generated question has no test
-cases, and drawing one would create a round that can never be scored.
+A standard pool varies open-ended rounds. Creating a session with `poolId` draws a
+distinct question for each eligible round and requires interviewer authorization when
+configured. A question whose statement matches one already drawn, ignoring case and
+spacing, is not drawn twice. Executable rounds keep their fixture-backed statement unless
+the interviewer explicitly selects a verified coding pilot pool.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/v1/interviews/pools` | List pools: id, label, count, generation time, provider and model. Requires the interviewer token when one is set. |
-| `POST` | `/api/v1/interviews/pools` | Generate a pool from `company`, `role`, `level`, `count` (max 20), plus optional `interviewType`, `questionType`, `jobSummary`. Returns `201` with the pool. Requires the interviewer token when one is set. |
+| `POST` | `/api/v1/interviews/pools` | Generate a pool from `company`, `role`, `level`, `count` (max 20), plus optional `interviewType`, `questionType`, `jobSummary`, and `llm`. Returns `201` with the pool. Requires the interviewer token when one is set. |
 | `GET` | `/api/v1/interviews/pools/{id}` | Read one pool with its questions. Requires the interviewer token when one is set. |
 
 Pools are stored as `data/interviews/pools/<id>.json`. A generation failure returns `502`
@@ -948,6 +984,57 @@ records `drawnQuestionId` and `drawnQuestionTitle`; the session records `poolId`
 }
 ```
 
+### Verified coding pilot
+
+Generation and selection are off by default. In the local HTTPS profile, set the flag for the track you want to test:
+
+| Track ID | Flag |
+| --- | --- |
+| `swe` | `CQ_VERIFIED_CODING_PILOT=1` |
+| `mle` | `CQ_VERIFIED_CODING_PILOT_MLE=1` |
+| `quant-research` | `CQ_VERIFIED_CODING_PILOT_QUANT_RESEARCH=1` |
+
+`GET /api/v1/llm/config` reports per-track availability in `verifiedCodingPilotTracks`. `verifiedCodingPilotEnabled` remains the Software Engineering value for older clients.
+
+A paired interviewer sends `questionType: "verified-coding-pilot"`, one of the track IDs as `interviewType`, `count: 1`, the usual company, role, and level, and the existing `llm` selection to the pool creation route. Omitting `interviewType` still selects Software Engineering. The server makes one bounded completion without web search. A rejected proposal does not create a pool.
+
+The response and pool list identify this mode with `kind: "verified-coding-pilot"` and the matching `track`. A new session can select the pool only on that track. It replaces only the unaided coding round with a verified Python variant. ML Engineering's built-in softmax and Quant Research's built-in exponentially weighted moving mean (EWMA) keep their original fixtures and evaluators when no pilot pool is selected. The Quant Research variant uses exact matching for the scaled integer outputs.
+
+The statement and public examples come from the independently verified contract. New pilot rounds include optional `publicExamples`, with `stdin` and `expectedStdout` strings
+per example. Both interviewer and candidate views receive these public examples. Older
+sessions omit the field. Private cases and their digest stay out of the API.
+
+The session pins a versioned fixture digest on disk; missing, corrupt, or incomplete
+fixtures leave the round unscored. Run uses only the input submitted from the editor,
+including a public sample if loaded, and never uses grading fixtures. See the [local
+smoke test](LOCAL_INTERVIEW_SETUP.md#try-the-verified-coding-pilot).
+
+### Researched coding draft preview
+
+`POST /api/v1/interviews/research-draft` requires an enabled, authenticated interviewer.
+Send `requestId` (UUID), `track` (`swe`, `mle`, `quant-dev`, `quant-research`), `level`
+(`junior`, `mid`, `senior`), and `llm` with a provider and model from `/api/v1/llm/config`.
+Omit `llm.apiKey` to use the server credential. A temporary key follows the same
+transport and authentication rules as pool generation.
+
+The server makes one [Tavily basic search](https://docs.tavily.com/documentation/api-reference/endpoint/search),
+using the server-only `TAVILY_API_KEY`, followed by one drafting completion using the
+selected provider and model. Search sends only a fixed query built from track and level;
+no candidate text, interview identifiers, or LLM credentials are sent to search.
+`researchSearchConfigured` in `/api/v1/llm/config` reports the presence of search
+configuration, not credential validity. Missing search configuration returns `503`.
+The response contains `draft`, `sources`, provider/model metadata, and `practiceOnly: true`.
+Links are taken from validated search results, not invented by the LLM. The draft includes a problem
+statement, input and output formats, a public example, rubric, and proposed private
+cases. The cases are unverified. No pool, session, or score is created by this route.
+
+A matching successful request ID is replayed from memory for up to 15 minutes. An
+in-flight or conflicting ID returns `409`. The preview is not written to disk. The
+per-process research quota defaults to 10 requests per minute
+(`CQ_RESEARCH_MAX_PER_MINUTE`); the authoring call also uses the existing LLM quota.
+A search with no valid citations fails rather than returning an ungrounded draft.
+Tavily credits and LLM inference are billed separately under the respective accounts.
+
 ---
 
 ## Access and Hardening
@@ -955,6 +1042,17 @@ records `drawnQuestionId` and `drawnQuestionTitle`; the session records `poolId`
 These controls live in `src/backend/security.go` and apply to the whole server, not just
 interview mode. They exist so a clone-and-run instance on loopback stays frictionless
 while anything reachable from the network is protected.
+
+### Local browser pairing
+
+For the default localhost HTTPS Docker startup, see the [local setup runbook](LOCAL_INTERVIEW_SETUP.md).
+In pairing mode, `interviewerAccessMode` is `local-pairing` and `interviewerTokenRequired`
+continues to mean interviewer authentication is required. `POST /api/v1/interviewer/pair`
+exchanges a host-issued code for a process-local eight-hour interviewer session cookie;
+`POST /api/v1/interviewer/sign-out` revokes it. Both require the configured HTTPS origin.
+The pairing code is issued by the local control socket, never through HTTP. Before
+pairing, a browser can grade a keyless practice round but cannot send paid LLM requests,
+including assistant messages.
 
 ### Interviewer token
 
@@ -1039,10 +1137,11 @@ environment:
   CQ_INTERVIEWER_TOKEN: "${CQ_INTERVIEWER_TOKEN:-}"
 ```
 
-So the default `make start` boots without a token, while `CQ_PUBLISH=0.0.0.0:8080` or
-`CQ_PUBLISH=8080` exposes the app beyond loopback and then needs `CQ_INTERVIEWER_TOKEN`.
-The refusal message names the bind and the three ways out: set the token, bind
-`127.0.0.1`, or publish only to a loopback address.
+The base Compose configuration (`make start-practice` with no overrides) boots on
+loopback without a token. Publishing it with `CQ_PUBLISH=0.0.0.0:8080` or
+`CQ_PUBLISH=8080` exposes it beyond loopback and requires `CQ_INTERVIEWER_TOKEN` and
+HTTPS. The local pairing command, `make start`, uses a separate overlay and always
+publishes HTTPS on `127.0.0.1:8443`.
 
 ### Static file root
 
@@ -1096,18 +1195,16 @@ judged round or a provider call can take minutes.
 
 ### Unconfigured providers
 
-`POST /api/v1/interviews/{id}/llm` returns `400` for a provider with no credentials
-rather than accepting a selection that would fail on its first use:
+`POST /api/v1/interviews/{id}/llm` without a temporary key returns `400` when the
+selected provider has no server credentials:
 
 ```json
 { "error": "provider openai has no credentials configured (OPENAI_API_KEY)" }
 ```
 
-An unknown provider returns `{"error": "unknown provider: <id>"}` and a model that does
-not belong to the provider returns
-`{"error": "model is not allowlisted for provider <id>"}`. `GET /api/v1/llm/config`
-reports the same credential state per provider as a `configured` boolean, and never any
-part of a key.
+An unknown provider or a model that does not belong to that provider returns `400`.
+`GET /api/v1/llm/config` reports server credential availability as the `configured`
+boolean, not as a guarantee that a provider accepts the key or serves the model.
 
 ### LLM environment in compose
 
@@ -1228,11 +1325,9 @@ The backend supports 14+ languages:
 - **Scripting**: Bash, Shell
 - **Database**: SQL
 
-### Execution Modes
+### Execution modes
 
-- **Docker Mode**: Runs code in Docker containers (default)
-- **Firecracker Mode**: Runs code in microVMs (production)
-- **Stub Mode**: Demo mode without sandboxing
+The executor supports an ungraded `run` with caller-supplied stdin and `judge` against a problem bundle. Both use Docker. An executor infrastructure error does not produce a candidate verdict.
 
 ---
 
@@ -1338,21 +1433,9 @@ Test cases are stored as pairs of `.in` and `.out` files:
 
 ## Configuration
 
-### Environment Variables
+### Environment variables
 
-```bash
-# Executor mode
-EXECUTOR_MODE=docker|firecracker|stub
-
-# AI API keys
-GEMINI_API_KEY=your_key
-OPENAI_API_KEY=your_key
-ANTHROPIC_API_KEY=your_key
-
-# Firecracker (if using)
-FC_KERNEL=/path/to/vmlinux
-FC_ROOTFS=/path/to/rootfs.ext4
-```
+Graded execution uses the Docker sandbox. See [sandbox setup and limits](SANDBOX.md) for the runtime configuration and the [LLM provider contract](#llm-providers) for optional AI configuration.
 
 ### Server Configuration
 
@@ -1393,10 +1476,9 @@ The full rules, with the boot matrix, are in [Access and Hardening](#access-and-
 
 ### Code Execution Security
 
-- **Sandboxing**: Docker containers or Firecracker VMs
-- **Resource Limits**: CPU, memory, and time limits
-- **Network Isolation**: No network access in sandbox
-- **File System Isolation**: Read-only problem files, write-only workspace
+- **Sandboxing**: Docker containers with CPU, memory, and time limits and no network.
+- **File system isolation**: Read-only root filesystem and job-scoped workspace. Private verified cases are delivered through stdin, not mounted.
+- **Infrastructure failures**: A sandbox that fails to launch produces no candidate verdict. A frozen interview round records a grading error without an outcome score. Practice Run and Submit return an execution error.
 
 ---
 
