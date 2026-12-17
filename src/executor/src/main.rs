@@ -303,6 +303,7 @@ fn docker_argv(sandbox: &SandboxSpec, container_name: &str, cmd: &str) -> Vec<St
         "--tmpfs=/tmp:rw,size=64m,exec".into(),
         "--cap-drop=ALL".into(),
         "--security-opt=no-new-privileges".into(),
+        "--label=ceesarcode.sandbox=true".into(),
     ];
 
     // Numerics must be deterministic and must not trip --pids-limit. An unpinned BLAS
@@ -1147,6 +1148,7 @@ mod tests {
             "capabilities must be dropped"
         );
         assert!(joined.contains("--security-opt=no-new-privileges"));
+        assert!(joined.contains("--label=ceesarcode.sandbox=true"));
         assert!(joined.contains("--memory=256m"));
         assert!(joined.contains("--pids-limit=128"));
         assert!(joined.contains("-w /runtime"));

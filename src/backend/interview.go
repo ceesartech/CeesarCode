@@ -1255,8 +1255,7 @@ func handleRoundRun(w http.ResponseWriter, r *http.Request, id, rid string) {
 
 	result, err := runInSandboxFn(&snapshot, snapshot.Draft.Files, bundle, in.RunStdin)
 	if err != nil {
-		logSandboxError("interview_run", err)
-		log.Printf("interview: run failed: %v", err)
+		logSandboxError("interview_run", err, "session_id", id, "round_id", rid)
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1717,8 +1716,7 @@ func runJudge(sessionID, roundID, hash string) {
 		return
 	}
 	if judgeErr != nil {
-		logSandboxError("interview_judge", judgeErr)
-		log.Printf("interview: judge failed for %s/%s: %v", sessionID, roundID, judgeErr)
+		logSandboxError("interview_judge", judgeErr, "session_id", sessionID, "round_id", roundID)
 		round.JudgeStatus = judgeError
 		round.IntegrityFlags = append(round.IntegrityFlags, "judge-error")
 	} else {

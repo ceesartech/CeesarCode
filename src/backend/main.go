@@ -831,8 +831,7 @@ func submit(w http.ResponseWriter, r *http.Request) {
 		MemoryMB:       config.MaxMemoryMB,
 	})
 	if err != nil {
-		logSandboxError("submit", err)
-		log.Printf("submit: executor error: %v", err)
+		logSandboxError("submit", err, "submission_id", subID, "problem_id", req.ProblemID)
 		http.Error(w, "Execution failed", 500)
 		return
 	}
@@ -891,8 +890,7 @@ func runCode(w http.ResponseWriter, r *http.Request) {
 		MemoryMB:       config.MaxMemoryMB,
 	})
 	if err != nil {
-		logSandboxError("run", err)
-		log.Printf("runCode: executor error: %v", err)
+		logSandboxError("run", err, "submission_id", subID)
 		writeJSONError(w, 500, err.Error())
 		return
 	}

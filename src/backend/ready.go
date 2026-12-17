@@ -11,6 +11,9 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode"
+
+	"golang.org/x/sync/singleflight"
 )
 
 const readinessCheckTimeout = 2 * time.Second
@@ -20,10 +23,17 @@ type readinessResponse struct {
 	Checks map[string]string `json:"checks"`
 }
 
+type readinessResult struct {
+	ready  bool
+	checks map[string]string
+}
+
 type readinessChecker struct {
 	checkDataDir      func(ctx context.Context, dir string) error
 	checkDockerInfo   func(ctx context.Context) error
 	checkSandboxImage func(ctx context.Context, image string) error
+	sf                singleflight.Group
+	dataSF            singleflight.Group
 }
 
 func defaultReadinessChecker() *readinessChecker {
@@ -31,10 +41,15 @@ func defaultReadinessChecker() *readinessChecker {
 		checkDataDir: checkReadableDir,
 		checkDockerInfo: func(ctx context.Context) error {
 			cmd := exec.CommandContext(ctx, dockerBin(), "info")
+			cmd.Env = dockerReadinessEnv(os.Environ())
 			return cmd.Run()
 		},
 		checkSandboxImage: func(ctx context.Context, image string) error {
-			cmd := exec.CommandContext(ctx, dockerBin(), "image", "inspect", image)
+			if err := validateSandboxImage(image); err != nil {
+				return err
+			}
+			cmd := exec.CommandContext(ctx, dockerBin(), "image", "inspect", "--", image)
+			cmd.Env = dockerReadinessEnv(os.Environ())
 			return cmd.Run()
 		},
 	}
@@ -45,7 +60,53 @@ func dockerBin() string {
 }
 
 func sandboxImageName() string {
-	return getEnv("CQ_SANDBOX_IMAGE", "ceesarcode/sandbox:latest")
+	if val, ok := os.LookupEnv("CQ_SANDBOX_IMAGE"); ok {
+		return val
+	}
+	return "ceesarcode/sandbox:latest"
+}
+
+func validateSandboxImage(image string) error {
+	if image == "" || strings.TrimSpace(image) == "" {
+		return errors.New("sandbox image must not be empty")
+	}
+	if strings.HasPrefix(image, "-") {
+		return errors.New("sandbox image must not start with '-'")
+	}
+	for i, r := range image {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return errors.New("sandbox image contains invalid whitespace or control characters")
+		}
+		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if i == 0 && !isAlphaNum {
+			return errors.New("sandbox image must start with an alphanumeric character")
+		}
+		switch {
+		case isAlphaNum, r == '.', r == '_', r == ':', r == '/', r == '@', r == '-':
+		default:
+			return errors.New("sandbox image contains unsupported characters")
+		}
+	}
+	return nil
+}
+
+func dockerReadinessEnv(environ []string) []string {
+	keep := func(name string) bool {
+		switch name {
+		case "PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY":
+			return true
+		default:
+			return false
+		}
+	}
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		if keep(name) {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 func checkReadableDir(_ context.Context, dir string) error {
@@ -73,20 +134,28 @@ func (rc *readinessChecker) evaluate(parentCtx context.Context) (bool, map[strin
 		"sandbox_image": "unavailable",
 	}
 
-	ctxData, cancelData := context.WithTimeout(parentCtx, readinessCheckTimeout)
-	defer cancelData()
-	if rc.checkDataDir != nil && rc.checkDataDir(ctxData, dataDir) == nil {
-		checks["data_dir"] = "ok"
+	ctx, cancel := context.WithTimeout(parentCtx, readinessCheckTimeout)
+	defer cancel()
+
+	if rc.checkDataDir != nil {
+		dir := dataDir
+		ch := rc.dataSF.DoChan(dir, func() (any, error) {
+			return nil, rc.checkDataDir(context.Background(), dir)
+		})
+		select {
+		case res := <-ch:
+			if res.Err == nil {
+				checks["data_dir"] = "ok"
+			}
+		case <-ctx.Done():
+		}
 	}
 
-	ctxDocker, cancelDocker := context.WithTimeout(parentCtx, readinessCheckTimeout)
-	defer cancelDocker()
-	if rc.checkDockerInfo != nil && rc.checkDockerInfo(ctxDocker) == nil {
+	if ctx.Err() == nil && rc.checkDockerInfo != nil && rc.checkDockerInfo(ctx) == nil {
 		checks["docker"] = "ok"
 
-		ctxImg, cancelImg := context.WithTimeout(parentCtx, readinessCheckTimeout)
-		defer cancelImg()
-		if rc.checkSandboxImage != nil && rc.checkSandboxImage(ctxImg, sandboxImageName()) == nil {
+		img := sandboxImageName()
+		if ctx.Err() == nil && validateSandboxImage(img) == nil && rc.checkSandboxImage != nil && rc.checkSandboxImage(ctx, img) == nil {
 			checks["sandbox_image"] = "ok"
 		}
 	}
@@ -101,21 +170,32 @@ func (rc *readinessChecker) handler() http.HandlerFunc {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		ready, checks := rc.evaluate(r.Context())
+		ch := rc.sf.DoChan("ready", func() (any, error) {
+			ready, checks := rc.evaluate(context.Background())
+			return readinessResult{ready: ready, checks: checks}, nil
+		})
+		var res readinessResult
+		select {
+		case sfRes := <-ch:
+			res = sfRes.Val.(readinessResult)
+		case <-r.Context().Done():
+			return
+		}
+
 		w.Header().Set("Content-Type", "application/json")
-		if !ready {
-			logReadinessFailure(checks)
+		if !res.ready {
+			logReadinessFailure(res.checks)
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(readinessResponse{
 				Status: "not_ready",
-				Checks: checks,
+				Checks: res.checks,
 			})
 			return
 		}
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(readinessResponse{
 			Status: "ready",
-			Checks: checks,
+			Checks: res.checks,
 		})
 	}
 }
@@ -193,16 +273,16 @@ func logReadinessFailureWith(logger *slog.Logger, checks map[string]string) {
 	)
 }
 
-func logSandboxError(op string, err error) {
-	logSandboxErrorWith(appLogger, op, err)
+func logSandboxError(op string, err error, attrs ...any) {
+	logSandboxErrorWith(appLogger, op, err, attrs...)
 }
 
-func logSandboxErrorWith(logger *slog.Logger, op string, err error) {
+func logSandboxErrorWith(logger *slog.Logger, op string, err error, attrs ...any) {
 	if logger == nil || err == nil {
 		return
 	}
-	logger.Error("sandbox_execution_error",
-		"op", op,
-		"error", err.Error(),
-	)
+	args := make([]any, 0, 4+len(attrs))
+	args = append(args, "op", op, "error", err.Error())
+	args = append(args, attrs...)
+	logger.Error("sandbox_execution_error", args...)
 }
