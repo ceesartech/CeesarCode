@@ -401,8 +401,9 @@ func main() {
 
 	mux := http.NewServeMux()
 
-	// Health check endpoint
+	// Health and readiness endpoints
 	mux.HandleFunc("/api/health", healthCheck)
+	mux.HandleFunc("/api/ready", readyCheck)
 	mux.HandleFunc("/api/config", getPublicConfig)
 
 	// More specific routes first. Mutations and credit-spending routes are operator-only when
@@ -475,6 +476,7 @@ func main() {
 	}
 
 	addr := listenAddr(config.Bind, config.Port)
+	logStartup(addr, config.AppEnv, config.Bind, interviewerAuthEnabled())
 	log.Printf("CeesarCode server starting on %s (env: %s)", addr, config.AppEnv)
 	if !interviewerAuthEnabled() {
 		log.Printf("interviewer actions are unauthenticated (local practice mode); set CQ_INTERVIEWER_TOKEN to require a token")
@@ -829,6 +831,7 @@ func submit(w http.ResponseWriter, r *http.Request) {
 		MemoryMB:       config.MaxMemoryMB,
 	})
 	if err != nil {
+		logSandboxError("submit", err)
 		log.Printf("submit: executor error: %v", err)
 		http.Error(w, "Execution failed", 500)
 		return
@@ -888,6 +891,7 @@ func runCode(w http.ResponseWriter, r *http.Request) {
 		MemoryMB:       config.MaxMemoryMB,
 	})
 	if err != nil {
+		logSandboxError("run", err)
 		log.Printf("runCode: executor error: %v", err)
 		writeJSONError(w, 500, err.Error())
 		return
