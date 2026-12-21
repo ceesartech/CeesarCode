@@ -10,7 +10,7 @@
 ## Reference
 
 - [Backend API](BACKEND_API.md): routes, access checks, and configuration.
-- [Sandbox](SANDBOX.md): execution, private cases, resource limits, and failure handling.
+- [Sandbox](SANDBOX.md): execution, private cases, [local memory sizing](SANDBOX.md#local-memory-sizing), and failure handling.
 - [Languages](LANGUAGE_SETUP.md): base and scientific Python images.
 - [Question generation](AI_QUESTION_GENERATION.md): distinguish pools, researched previews, and practice authoring.
 - [Pair and design assistance](PAIR-AGENT.md): separate from the interview judge.
@@ -19,15 +19,15 @@
 
 ## Development
 
-The repository root has the `Makefile` and the active Compose files. `src/frontend` contains the React app, `src/backend` the Go API, and `src/executor` the Rust runner. `config` holds the image build definitions. `data/problems` contains the mounted practice library; `data/interviews` contains the track, round, and fixture definitions along with gitignored local interview state. Do not delete local data to refresh the app.
+The repository root has the `justfile` and the active Compose files. Run `just` to list the development commands. `src/frontend` contains the React app, `src/backend` the Go API, and `src/executor` the Rust runner. `config` holds the image build definitions. `data/problems` contains the mounted practice library; `data/interviews` contains the track, round, and fixture definitions along with gitignored local interview state. Do not delete local data to refresh the app.
 
-For verification, use Go 1.25.1 or later, Node.js 20 and npm, and a Rust toolchain with `rustfmt`. From the repository root:
+For verification, use [Just](https://github.com/casey/just), Go 1.25.1 or later, Node.js 20 and npm, and a Rust toolchain with `rustfmt`. From the repository root:
 
 ```sh
 npm --prefix src/frontend ci
-make verify
+just verify
 ```
 
-`make verify` uses the Go and Cargo lockfiles, runs the test suites, and builds the frontend. It does not start a Docker daemon. Use `make start-practice` or `make start` to verify changes against real containers. `npm --prefix src/frontend run dev` starts the Vite frontend for iteration; its API proxy needs a backend separately. A Vite build alone does not execute submissions.
+`just verify` uses the Go and Cargo lockfiles, runs the test suites, and builds the frontend. It does not start a Docker daemon. Use `just start-practice` or `just start` to verify changes against real containers. `npm --prefix src/frontend run dev` starts the Vite frontend for iteration; its API proxy needs a backend separately. A Vite build alone does not execute submissions.
 
 [Decision records](decisions/) describe architectural choices, including superseded ones. [Change proposals](specs/) track acceptance checks. [Changelog](CHANGELOG.md) records historical features and is not a current feature list.

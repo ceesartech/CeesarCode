@@ -1,6 +1,6 @@
 # Deployment guidance
 
-The maintained configuration is the root `docker-compose.yml`, with `docker-compose.local-https.yml` used only by `make start` for local browser pairing. For use on your own machine, follow [local interview setup](LOCAL_INTERVIEW_SETUP.md) or [local practice setup](LOCAL_PRACTICE_SETUP.md).
+The maintained configuration is the root `docker-compose.yml`, with `docker-compose.local-https.yml` used only by the local HTTPS recipes in the `justfile` for browser pairing. For use on your own machine, follow [local interview setup](LOCAL_INTERVIEW_SETUP.md) or [local practice setup](LOCAL_PRACTICE_SETUP.md).
 
 For a manually managed deployment, review these requirements before exposing a port:
 

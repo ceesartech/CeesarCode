@@ -31,7 +31,7 @@ export default function ResearchQuestionDraft({
 }) {
   const canGenerate = canConfigureLLM && interviewerAuthRequired && searchConfigured && modelReady && !busy && !disabled
   let unavailableReason = ''
-  if (!interviewerAuthRequired) unavailableReason = 'Research requires interviewer access. For local Docker, use make start and open the HTTPS app.'
+  if (!interviewerAuthRequired) unavailableReason = 'Research requires interviewer access. For local Docker, use just start and open the HTTPS app.'
   else if (!canConfigureLLM) unavailableReason = 'Sign in as the interviewer above to generate a researched draft.'
   else if (!searchConfigured) unavailableReason = 'Web search is not configured. Set TAVILY_API_KEY on the server and restart it.'
   else if (!modelReady) unavailableReason = 'Choose a model and enter its provider key above, or use a server-configured key.'

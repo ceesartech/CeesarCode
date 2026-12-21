@@ -39,7 +39,7 @@ lockfile to consume.
    its base. The double-URL-decode in `deleteProblem` is removed.
 6. **Loopback by default.** The server binds `127.0.0.1` unless `CQ_BIND` says otherwise;
    Compose publishes to `127.0.0.1` only.
-7. **One entrypoint.** `make start` builds the sandbox image and starts the stack. Only
+7. **One entrypoint.** `just start` builds the sandbox image and starts the stack. Only
    Docker is required on the host.
 8. **Lockfiles are committed.** `go.sum`, `package-lock.json`, and `Cargo.lock` are no
    longer ignored, and build artifacts are untracked.

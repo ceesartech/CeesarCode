@@ -4,7 +4,7 @@
 # the base image so the language toolchains are not duplicated, and it is only ever used
 # through the same hardened `docker run` flags the executor always applies.
 #
-# Build order matters: the base image must exist first, which `make sandbox-ml` handles.
+# Build order matters: the base image must exist first, which `just sandbox-ml` handles.
 ARG BASE_IMAGE=ceesarcode/sandbox:latest
 FROM ${BASE_IMAGE}
 

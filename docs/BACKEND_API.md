@@ -1137,10 +1137,10 @@ environment:
   CQ_INTERVIEWER_TOKEN: "${CQ_INTERVIEWER_TOKEN:-}"
 ```
 
-The base Compose configuration (`make start-practice` with no overrides) boots on
+The base Compose configuration (`just start-practice` with no overrides) boots on
 loopback without a token. Publishing it with `CQ_PUBLISH=0.0.0.0:8080` or
 `CQ_PUBLISH=8080` exposes it beyond loopback and requires `CQ_INTERVIEWER_TOKEN` and
-HTTPS. The local pairing command, `make start`, uses a separate overlay and always
+HTTPS. The local pairing command, `just start`, uses a separate overlay and always
 publishes HTTPS on `127.0.0.1:8443`.
 
 ### Static file root
@@ -1208,9 +1208,8 @@ boolean, not as a guarantee that a provider accepts the key or serves the model.
 
 ### LLM environment in compose
 
-Before this change the container received no provider variables, so every AI feature
-reported a missing key under `make start`. Compose now passes the selection and every
-credential through from the host environment:
+When using `just start`, Compose passes the provider selection and configured
+credentials through from the host environment:
 
 ```yaml
 LLM_PROVIDER: "${LLM_PROVIDER:-}"
@@ -1224,7 +1223,7 @@ CLOUDFLARE_ACCOUNT_ID: "${CLOUDFLARE_ACCOUNT_ID:-}"
 
 An unset key passes through as empty, which is exactly the unconfigured state described
 above, so the provider reports itself unavailable instead of failing at call time. Export
-the keys in the host shell before `make start`.
+the keys in the host shell before `just start`, or enter a temporary provider key in the paired browser.
 
 ---
 

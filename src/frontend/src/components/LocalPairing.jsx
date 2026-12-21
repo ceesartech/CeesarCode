@@ -47,7 +47,7 @@ export default function LocalPairing({
         type="password"
         value={setupCode}
         onChange={(e) => setSetupCode(e.target.value)}
-        placeholder="Run make setup-code"
+        placeholder="Run just setup-code"
         autoComplete="off"
         spellCheck={false}
         style={{ ...inputStyle, width: '190px' }}

@@ -25,7 +25,7 @@
 src/frontend/dist/
 /dist/
 
-# Compiled backend binary (rebuilt by `make start`)
+# Compiled backend binary from local builds
 src/backend/ceesarcode
 
 # Shared sandbox runtime directory used by native runs

@@ -89,7 +89,7 @@ func TestStartupRefusesExposedBindWithoutToken(t *testing.T) {
 }
 
 // In a container the server binds 0.0.0.0 and exposure is decided by the host publish spec.
-// This is the make start path, and it must boot without a token when published to loopback.
+// This is the just start path, and it must boot without a token when published to loopback.
 func TestContainerBindFollowsPublishedAddress(t *testing.T) {
 	t.Setenv("CQ_INTERVIEWER_TOKEN", "")
 	cases := map[string]bool{ // CQ_PUBLISHED_ADDR -> allowed without a token

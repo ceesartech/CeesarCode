@@ -115,8 +115,16 @@ name falls back to `standard` rather than failing open to an unbounded container
 | `modeling` | 60s | 2048 MB | 2 | 256 | `ceesarcode/sandbox-ml:latest` |
 | `benchmark` | 15s | 512 MB | 1 | 128 | `ceesarcode/sandbox:latest` |
 
-Interview round templates select a profile with `sandboxProfile`. `make sandbox-ml`
+Interview round templates select a profile with `sandboxProfile`. `just sandbox-ml`
 builds the ML image, which layers the pinned scientific Python stack on the base image.
+
+## Local memory sizing
+
+For one local practice or interview session, start with **4 GiB allocated to Docker Desktop** and **8 GiB of host RAM**. For a modeling round or a scientific image build, start with **6 to 8 GiB for Docker** and prefer **16 GiB of host RAM**. These are planning estimates, not measured minimums. Cold builds and other running containers may need more. The browser, including the optional Pyodide notebook, uses host memory outside Docker. The application's AI providers run inference remotely.
+
+The current Compose defaults cap a single standard sandbox at **256 MiB**, a benchmark sandbox at **512 MiB**, and a modeling sandbox at **2 GiB**. These are limits, not reservations or estimates of idle app usage. A job runs cases sequentially. The app defaults to **10 concurrent executions**; if all ten hit their caps at once, the sandboxes alone can use **2.5 GiB** for standard, **5 GiB** for benchmark, or **20 GiB** for modeling. Allow extra memory for the app, Docker, and builds. On a shared or memory-constrained Docker host, set `MAX_CONCURRENT_EXECUTIONS` in the `app` service environment using a Compose override; the base Compose file does not pass through a host-side assignment of that variable.
+
+To measure your setup, run `docker stats --no-stream` with CeesarCode idle, then run `docker stats` in a second terminal while submitting a representative solution. Watch the app and the short-lived `cq-` sandbox containers. Docker Desktop's memory allocation is separate from container usage, and these snapshots can miss brief peaks.
 
 ## Evaluators
 
@@ -216,9 +224,9 @@ accepts both.
 ## Verifying it
 
 ```bash
-make verify-sandbox     # every language toolchain present in the sandbox image
-make verify-ml          # the scientific Python stack in the ML image
-make test               # executor and backend unit tests
+just verify-sandbox     # every language toolchain present in the sandbox image
+just verify-ml          # the scientific Python stack in the ML image
+just test               # executor and backend unit tests
 ```
 
 Unit tests cover the argv construction (so a flag cannot silently disappear), path
@@ -228,7 +236,7 @@ read-only dataset mount with no writable alias, the checker-only `/check` mount,
 `CQ_SANDBOX_SCOPE` value handling, and BLAS thread pinning. They do not start a
 container, so they pass without a Docker daemon.
 
-`make verify` also exercises the lifecycle with a fake Docker client, including a missing or unstarted container, inconsistent state, confirmed reserved-code exits, bounded timeouts, and checker failures. For a live happy-path check on a running daemon, follow [local practice setup](LOCAL_PRACTICE_SETUP.md). Use an isolated local stack for any launch-failure smoke test, not an active interview or a shared daemon.
+`just verify` also exercises the lifecycle with a fake Docker client, including a missing or unstarted container, inconsistent state, confirmed reserved-code exits, bounded timeouts, and checker failures. For a live happy-path check on a running daemon, follow [local practice setup](LOCAL_PRACTICE_SETUP.md). Use an isolated local stack for any launch-failure smoke test, not an active interview or a shared daemon.
 
 ## Known limits
 

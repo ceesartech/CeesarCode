@@ -265,7 +265,7 @@ capped output. Four targeted extensions unlock MLE and Quant cleanly:
    PyTorch does not spawn one thread per host core and trip `--pids-limit`.
 4. **Optional ML/Quant sandbox image.** Keep `config/Dockerfile.sandbox` lean for SWE. Add
    an optional `config/Dockerfile.sandbox-ml` (`ceesarcode/sandbox-ml:latest`, built via
-   `make sandbox-ml`) that layers `scipy`, `scikit-learn`, `statsmodels`, `pyarrow`,
+   `just sandbox-ml`) that layers `scipy`, `scikit-learn`, `statsmodels`, `pyarrow`,
    `matplotlib` (headless `Agg`), and CPU-only `torch` onto the base image. Round templates
    select the image by profile key against a server allowlist.
 
@@ -276,15 +276,13 @@ PNG plots saved under the job directory. Server-managed Jupyter kernels are defe
 
 ### Ordered implementation slices
 
-`Makefile` already provides `make verify` (fmt checks, `go vet`, `go build`, `go test`,
-`cargo test`). Extend `make verify` in slice 1 to cover interview tests and an optional
-Docker-sandbox integration target (`make verify-e2e`), and require it at every slice
-boundary.
+Use `just verify` at each slice boundary. For live sandbox checks, use the
+[local practice guide](LOCAL_PRACTICE_SETUP.md).
 
-| Slice | Files, data, and API | Acceptance check before `make verify` |
+| Slice | Files, data, and API | Acceptance check before `just verify` |
 |---|---|---|
 | 1. Timed session engine, tracks & report | Add `src/backend/interview*.go` + tests, `data/interviews/tracks/*.json` (all 4 tracks wired to schema), one curated SWE template + private fixture, and `src/frontend/src/components/InterviewSession.jsx`. Update `src/backend/main.go`, `src/frontend/src/App.jsx`, `src/executor/src/main.rs` (job-scoped mount, private stdin without staging `.out`, redacted private errors), and `docs/BACKEND_API.md`. Routes under `/api/v1/interviews`: create/read session (with `track`), round `start`, `draft`, `run`, `finish`, and session `ratings`, `report`, `publish`. | Reload cannot reset the clock. Deadline and finish races freeze one artifact. Candidate cannot reach private fixtures, raw judge output, generic AI, Pyodide, or reviewer notes. Existing practice mode still works unchanged. |
-| 2. Evaluators, datasets & ML/Quant sandbox | Wire trusted checker execution (`numeric`, `metric`, `benchmark`, AST check) and `/data:ro` dataset + holdout swap in `src/executor/src/main.rs`; add named resource profiles + BLAS thread env pinning; add `config/Dockerfile.sandbox-ml` + `make sandbox-ml`. Seed one MLE modeling task (upgrading `ml-iris-classification` or a clean leakage-tested dataset), one numeric task (wiring `float-mean/v1/checker/checker.py`), one QR time-series modeling task, and one QD C++/Rust benchmark task. | `float-mean` passes via `checker.py`. Modeling task runs against public data in `run` and unseen holdout in `judge` without leaking labels. OpenBLAS/NumPy runs stay within `pids-limit`. Forbidden-import or lookahead failure triggers the integrity cap cleanly. |
+| 2. Evaluators, datasets & ML/Quant sandbox | Wire trusted checker execution (`numeric`, `metric`, `benchmark`, AST check) and `/data:ro` dataset + holdout swap in `src/executor/src/main.rs`; add named resource profiles + BLAS thread env pinning; add `config/Dockerfile.sandbox-ml` + `just sandbox-ml`. Seed one MLE modeling task (upgrading `ml-iris-classification` or a clean leakage-tested dataset), one numeric task (wiring `float-mean/v1/checker/checker.py`), one QR time-series modeling task, and one QD C++/Rust benchmark task. | `float-mean` passes via `checker.py`. Modeling task runs against public data in `run` and unseen holdout in `judge` without leaking labels. OpenBLAS/NumPy runs stay within `pids-limit`. Forbidden-import or lookahead failure triggers the integrity cap cleanly. |
 | 3. Non-code & practical rounds across tracks | Extend templates, `interview*.go`, and `InterviewSession.jsx`. Add Markdown + KaTeX rendering for QR math/proofs and structured design templates (SWE, MLE, QD) paired with Excalidraw; add fixed-diff viewer with line anchors (SWE, ML leakage, Quant backtest diffs) and debug/behavioral views. Reuse `draft`, `finish`, and `ratings` routes; no new endpoints. | Seeded debug bugs reproduce deterministically. Invalid review anchors are rejected. Math expressions render offline without external CDN calls. All four tracks run end to end and publish complete reports. |
 | 4. Observed AI assistance & domain defense | Update `AgentPanel.jsx` and `src/backend/interview*.go`. Add round-scoped `POST /assistant/messages` and `POST /assistant/decisions` with track-aware system prompts and unaided-defense phase lock. Persist server-owned turns, provider outcomes, and patch references. | Direct calls fail in blocked rounds and during the 5-minute defense. Duplicate requests do not duplicate turns. Provider outage marks evidence `pending`, not zero. Private fixtures and holdout datasets are never sent to AI providers. |
 

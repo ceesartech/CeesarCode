@@ -3,16 +3,16 @@ import React, { useId } from 'react'
 const PILOT_TRACK_META = {
   swe: {
     round: 'Unaided Coding',
-    flag: 'CQ_VERIFIED_CODING_PILOT=1 make start',
+    flag: 'CQ_VERIFIED_CODING_PILOT=1 just start',
     allowLegacyBoolean: true
   },
   mle: {
     round: 'Unaided ML Coding',
-    flag: 'CQ_VERIFIED_CODING_PILOT_MLE=1 make start'
+    flag: 'CQ_VERIFIED_CODING_PILOT_MLE=1 just start'
   },
   'quant-research': {
     round: 'Unaided Numerical Coding',
-    flag: 'CQ_VERIFIED_CODING_PILOT_QUANT_RESEARCH=1 make start'
+    flag: 'CQ_VERIFIED_CODING_PILOT_QUANT_RESEARCH=1 just start'
   }
 }
 
@@ -91,7 +91,7 @@ function pilotInstructions(availability, modelReady, busy, track) {
     case 'off':
       return <>The pilot is off. When no interview is running, start the local HTTPS app with <code>{meta.flag}</code>.</>
     case 'unpaired':
-      return <>Run <code>make setup-code</code>, then use <strong>Pair browser</strong> above to enable generation for this browser.</>
+      return <>Run <code>just setup-code</code>, then use <strong>Pair browser</strong> above to enable generation for this browser.</>
     default:
       if (busy) return 'Wait for the current action to finish.'
       if (!modelReady) return 'Choose a provider and model above. Enter a provider key if one is not configured.'

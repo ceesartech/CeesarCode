@@ -54,10 +54,10 @@ const disabledAction = /<button[^>]*\bdisabled=""[^>]*>Generate verified coding 
 
 for (const [name, props, reason] of [
   ['other track', { track: 'quant-dev' }, /Select Software Engineering, ML Engineering, or Quant Research/],
-  ['flag off', { config: { ...enabled, verifiedCodingPilotEnabled: false } }, /CQ_VERIFIED_CODING_PILOT=1 make start/],
+  ['flag off', { config: { ...enabled, verifiedCodingPilotEnabled: false } }, /CQ_VERIFIED_CODING_PILOT=1 just start/],
   ['older server', { config: { interviewerAuthorized: true } }, /does not report pilot availability/],
   ['config missing', { config: null }, /Could not confirm pilot availability/],
-  ['browser unpaired', { config: { ...enabled, interviewerAuthorized: false } }, /make setup-code.*Pair browser/],
+  ['browser unpaired', { config: { ...enabled, interviewerAuthorized: false } }, /just setup-code.*Pair browser/],
   ['model not ready', { modelReady: false }, /Choose a provider and model/],
   ['request in progress', { busy: true }, /Wait for the current action/]
 ]) {
@@ -87,7 +87,7 @@ test('verifiedCodingPilotTracks overrides legacy flag and tracks have independen
 
   const sweOffHtml = render({ track: 'swe', config: sweOffMleOn })
   assert.match(sweOffHtml, disabledAction)
-  assert.match(sweOffHtml, /CQ_VERIFIED_CODING_PILOT=1 make start/)
+  assert.match(sweOffHtml, /CQ_VERIFIED_CODING_PILOT=1 just start/)
 
   const mleReadyHtml = render({ track: 'mle', config: sweOffMleOn })
   assert.doesNotMatch(mleReadyHtml, disabledAction)
@@ -103,7 +103,7 @@ test('verifiedCodingPilotTracks overrides legacy flag and tracks have independen
 
   const mleOffHtml = render({ track: 'mle', config: sweOnMleOff })
   assert.match(mleOffHtml, disabledAction)
-  assert.match(mleOffHtml, /CQ_VERIFIED_CODING_PILOT_MLE=1 make start/)
+  assert.match(mleOffHtml, /CQ_VERIFIED_CODING_PILOT_MLE=1 just start/)
 })
 
 test('older server without verifiedCodingPilotTracks only falls back for SWE', () => {
@@ -114,7 +114,7 @@ test('older server without verifiedCodingPilotTracks only falls back for SWE', (
   const mleUnknownHtml = render({ track: 'mle', config: legacyEnabled })
   assert.match(mleUnknownHtml, disabledAction)
   assert.match(mleUnknownHtml, /does not report pilot availability/)
-  assert.match(mleUnknownHtml, /CQ_VERIFIED_CODING_PILOT_MLE=1 make start/)
+  assert.match(mleUnknownHtml, /CQ_VERIFIED_CODING_PILOT_MLE=1 just start/)
 })
 
 test('MLE pilot requires pairing and unsupported tracks remain unavailable', () => {
@@ -125,7 +125,7 @@ test('MLE pilot requires pairing and unsupported tracks remain unavailable', () 
   assert.equal(codingPilotAvailability('mle', unpaired), 'unpaired')
   const unpairedHtml = render({ track: 'mle', config: unpaired })
   assert.match(unpairedHtml, disabledAction)
-  assert.match(unpairedHtml, /make setup-code.*Pair browser/)
+  assert.match(unpairedHtml, /just setup-code.*Pair browser/)
 
   const allReady = {
     verifiedCodingPilotTracks: { swe: true, mle: true },
@@ -141,7 +141,7 @@ test('Quant Research readiness is independent and names its numerical coding rou
   assert.equal(codingPilotAvailability('quant-research', enabled), 'unknown')
   const offHtml = render({ track: 'quant-research', config })
   assert.match(offHtml, disabledAction)
-  assert.match(offHtml, /CQ_VERIFIED_CODING_PILOT_QUANT_RESEARCH=1 make start/)
+  assert.match(offHtml, /CQ_VERIFIED_CODING_PILOT_QUANT_RESEARCH=1 just start/)
   const quantOnly = { ...config, verifiedCodingPilotTracks: { swe: false, mle: false, 'quant-research': true } }
   assert.equal(codingPilotAvailability('mle', quantOnly), 'off')
   assert.equal(codingPilotAvailability('swe', quantOnly), 'off')

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,13 +8,21 @@ import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 
-function dryRun(target, overrides = {}) {
-  return execFileSync('make', ['-n', target], {
+function runJust(args, overrides = {}) {
+  const result = spawnSync('just', args, {
     cwd: root,
     env: { ...process.env, ...overrides },
     encoding: 'utf8',
     timeout: 5000
   })
+  if (result.error) throw result.error
+  return result
+}
+
+function dryRun(target, overrides = {}) {
+  const result = runJust(['--dry-run', target], overrides)
+  assert.equal(result.status, 0, result.stderr)
+  return result.stderr
 }
 
 test('start-practice pins the keyless base stack and waits before printing the loopback URL', () => {
@@ -46,7 +54,7 @@ test('start-practice pins the keyless base stack and waits before printing the l
   assert.ok(output.lastIndexOf('http://127.0.0.1:8080') > output.lastIndexOf('--wait-timeout'))
 })
 
-test('start-practice rejects a Docker Engine without localhost publication isolation before building', (t) => {
+function fakeDocker(t) {
   const bin = mkdtempSync(join(tmpdir(), 'cq-practice-test-'))
   t.after(() => rmSync(bin, { recursive: true, force: true }))
   writeFileSync(join(bin, 'docker'), `#!/bin/sh
@@ -55,20 +63,24 @@ if [ "$1" = version ] && [ "$2" = --format ]; then
 else
   printf 'DOCKER %s\\n' "$*"
   if [ "$1" = compose ]; then
+    printf 'TLS dir: %s\\n' "$CQ_LOCAL_TLS_DIR"
     exit "$TEST_COMPOSE_EXIT"
   fi
 fi
 `, { mode: 0o700 })
+  return { PATH: `${bin}:${process.env.PATH}`, TEST_COMPOSE_EXIT: '0', CQ_LOCAL_TLS_DIR: '' }
+}
 
-  const start = (version, composeExit = '0') => spawnSync('make', ['start-practice'], {
-    cwd: root,
-    env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, TEST_DOCKER_VERSION: version, TEST_COMPOSE_EXIT: composeExit },
-    encoding: 'utf8',
-    timeout: 5000
+test('start-practice rejects a Docker Engine without localhost publication isolation before building', (t) => {
+  const env = fakeDocker(t)
+  const start = (version, composeExit = '0', options = []) => runJust([...options, 'start-practice'], {
+    ...env,
+    TEST_DOCKER_VERSION: version,
+    TEST_COMPOSE_EXIT: composeExit
   })
-  for (const version of ['27.5.1', '']) {
-    const old = start(version)
-    assert.equal(old.status, 2)
+  for (const [version, options] of [['27.5.1', []], ['', []], ['27.5.1', ['--no-deps']]]) {
+    const old = start(version, '0', options)
+    assert.equal(old.status, 1, old.stderr)
     assert.match(old.stderr, /Docker Engine 28/)
     assert.doesNotMatch(old.stdout, /DOCKER build|DOCKER compose|practice is ready/)
   }
@@ -78,16 +90,44 @@ fi
   assert.match(supported.stdout, /practice is ready at http:\/\/127\.0\.0\.1:8080/)
 
   const unhealthy = start('28.0.0', '1')
-  assert.equal(unhealthy.status, 2)
+  assert.equal(unhealthy.status, 1, unhealthy.stderr)
   assert.match(unhealthy.stdout, /DOCKER compose .+--wait/)
   assert.doesNotMatch(unhealthy.stdout, /practice is ready/)
 })
 
-test('make start still selects the HTTPS pairing overlay', () => {
+test('setup-code requires stdout to be a terminal', (t) => {
+  const nonTerminal = runJust(['setup-code'], fakeDocker(t))
+  assert.equal(nonTerminal.status, 1, nonTerminal.stderr)
+  assert.match(nonTerminal.stderr, /Run just setup-code in a local terminal/)
+  assert.doesNotMatch(nonTerminal.stdout, /DOCKER compose/)
+})
+
+test('just start still selects the HTTPS pairing overlay', () => {
   const output = dryRun('start')
   assert.match(output, /scripts\/local-tls\.sh/)
   assert.match(output, /CQ_PUBLISH=127\.0\.0\.1:8443 .* -f docker-compose\.yml -f docker-compose\.local-https\.yml up/)
   assert.doesNotMatch(output, /--env-file \/dev\/null/)
+})
+
+test('non-TLS tasks do not require HOME and TLS overrides preserve spaces and apostrophes', (t) => {
+  const env = { ...fakeDocker(t), HOME: undefined, LOCAL_TLS_DIR: undefined }
+  const result = runJust(['--dry-run', 'verify'], env)
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stderr, /cargo fmt --check/)
+
+  const noTls = runJust(['logs-local-https'], env)
+  assert.equal(noTls.status, 1, noTls.stderr)
+  assert.match(noTls.stderr, /Set LOCAL_TLS_DIR or HOME/)
+  assert.doesNotMatch(noTls.stdout, /DOCKER compose/)
+
+  const dir = "/tmp/TLS sample's folder"
+  for (const result of [
+    runJust(['logs-local-https'], { ...env, LOCAL_TLS_DIR: dir }),
+    runJust(['--set', 'local_tls_dir', dir, 'logs-local-https'], env)
+  ]) {
+    assert.equal(result.status, 0, result.stderr)
+    assert.ok(result.stdout.includes(`TLS dir: ${dir}\n`), result.stdout)
+  }
 })
 
 test('common image builds select tool archives for the target architecture', () => {

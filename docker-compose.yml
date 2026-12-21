@@ -1,9 +1,9 @@
 # CeesarCode base stack for local practice and manual deployments.
 #
-#   make start           start with the local HTTPS overlay
-#   make start-practice  start this base configuration without the overlay
-#   make stop            stop either mode
-#   make logs            follow logs
+#   just start           start with the local HTTPS overlay
+#   just start-practice  start this base configuration without the overlay
+#   just stop            stop either mode
+#   just logs            follow logs
 #
 # The port is published to 127.0.0.1 only, so a clone-and-run instance is never
 # reachable from the network. Override with CQ_PUBLISH if you deliberately want more.

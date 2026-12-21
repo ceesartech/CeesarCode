@@ -1,8 +1,8 @@
 # Localhost HTTPS and browser-pairing overlay for docker-compose.yml.
-# Start with: make start
+# Start with: just start
 #
 # Ports are intentionally not redefined here to avoid Docker Compose list merging.
-# `make start` passes CQ_PUBLISH=127.0.0.1:8443 so the base service's
+# `just start` passes CQ_PUBLISH=127.0.0.1:8443 so the base service's
 # port mapping and CQ_PUBLISHED_ADDR both bind 127.0.0.1:8443 -> container 8080.
 # Only the public CA, leaf cert, and leaf key are mounted read-only; ca.key stays
 # outside container mounts.
